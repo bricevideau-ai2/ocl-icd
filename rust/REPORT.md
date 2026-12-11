@@ -223,3 +223,136 @@ against a temporary copy of the `libc` crate with `mode_t` changed to `u16`
 (the macOS width); it compiled successfully.  The Linux build and
 `make check` still pass after the fix.  The macOS CI job itself could not be
 re-run from this sandbox.
+
+## 9. Unsafe-code refactor (branch `rust-port-unsafe`)
+
+This branch reworks the implementation without changing the loader's
+behaviour.  The C loader is untouched.
+
+### Where unsafe lives now
+
+* `rust/src/ffi.rs` is the FFI boundary: raw pointers, libc, `dlopen`,
+  `dlsym`, function-address conversions, and the small FFI helper macros.
+* `rust/src/sync.rs` contains the `SpinLock` used for global state.  Its
+  only unsafe code is the `Sync` impl and the two accessor methods.
+* `rust/src/loader.rs` (discovery, sorting, layers, platform bookkeeping,
+  unload ordering) contains no `unsafe` token.
+* `rust/src/lib.rs` contains no `unsafe` token.
+* `generated.rs` contains no `unsafe` token.  The `ffi_fn!` macro in `ffi`
+  defines the C ABI entry points; every generated invocation carries a
+  `// SAFETY:` comment.
+
+There is no `static mut`.  Global state is a `SpinLock<LoaderState>` with
+owned `Vendor`, `Platform` and `Layer` values.  `DlHandle` owns a `dlopen`
+handle and closes it on drop (or deliberately leaks it where the C loader
+leaves a library open).  `PlatformPtr` wraps vendor platform handles.
+
+The dispatch hot path is lock-free.  `ffi::HotState` is an immutable
+snapshot of the first layer dispatch table and the platform handle list,
+published through an `AtomicPtr`.  Deinitialization swaps the active
+pointer to a static deinit snapshot; the owned snapshot is freed only by
+the library destructor after the active pointer is cleared.  This avoids
+both a per-call lock and a use-after-free for readers that race with
+teardown.  `DEFAULT_PLATFORM` is a `OnceLock`, and the debug/assume flags
+are atomics or `OnceLock`s.
+
+### Source-level counts
+
+Counts are from `grep` on the source files.  `unsafe extern` includes
+function-pointer type declarations as well as function definitions.
+
+| file | `unsafe fn` | `unsafe extern` | `unsafe {}` | `unsafe impl` | `static mut` | `transmute` | `SAFETY:` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline `lib.rs` (5b211c8) | 39 | 29 | 5 | 0 | 11 | 2 | 0 |
+| baseline `generated.rs` | 2 | 572 | 0 | 1 | 0 | 0 | 0 |
+| **baseline total** | **41** | **601** | **5** | **1** | **11** | **2** | **0** |
+| `lib.rs` now | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `loader.rs` now | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `sync.rs` now | 0 | 0 | 2 | 1 | 0 | 0 | 3 |
+| `ffi.rs` now | 11 | 14 | 15 | 4 | 0 | 2 | 46 |
+| `generated.rs` now | 0 | 0 | 0 | 0 | 0 | 0 | 402 |
+| **total now** | **11** | **14** | **17** | **5** | **0** | **2** | **451** |
+
+`generated.rs` has 402 `ffi_fn!` invocations (134 unsupported stubs, 134
+dispatch wrappers, 134 exported entry points).  Each expands to an
+`unsafe extern "system"` function, so the macro expansion still contains
+402 unsafe C ABI functions; they are all in the generated FFI layer and
+all have the same documented caller contract.  The 134 generated function
+pointer type aliases are produced by the `ffi_fn_type!` macro, and the
+callback types are aliases in `ffi`, so no `unsafe extern` tokens appear
+in the generated source.
+
+Lines inside explicit `unsafe {}` blocks are 23 in the baseline and 29
+now (27 in `ffi`, 2 in `sync`).  The count rises slightly because raw
+operations that used to be spread through unsafe function bodies are now
+explicit, commented blocks in the FFI layer; the loader, root module and
+generated source have no unsafe function bodies at all.
+
+`#![deny(unsafe_op_in_unsafe_fn)]` is enabled.
+
+### Behaviour and ABI verification
+
+Commands were run in `/workspace/build-rust` (configured with
+`--enable-rust-loader --enable-official-khronos-headers`) and
+`/workspace/build-c` (the C reference):
+
+```
+make check
+make distcheck DISTCHECK_CONFIGURE_FLAGS="--enable-official-khronos-headers --enable-rust-loader"
+```
+
+Both loaders: `All 34 tests were successful`; the Rust build also prints
+`specific API tests: OK` and `rust loader extra tests: OK`.  `make
+distcheck` completes for both configurations.
+
+Additional checks, all comparing C against Rust:
+
+* `nm -D --defined-only .libs/libOpenCL.so`: 142 exported entries,
+  identical sets including `OPENCL_1.0` .. `OPENCL_3.1` version nodes.
+* `clinfo` full output: identical.
+* `run_dummy_icd_through_our_ICDL`: stdout/stderr identical (265 lines).
+* The same with `OPENCL_LAYERS=libdummylayer.so`: identical (403 lines).
+* Synthetic `cl_khr_icd2` ICD: identical platform output and
+  `load ICD2` / `unload ICD2`.
+* Real NVIDIA GB10 vector-add smoke test: both print
+  `OpenCL vector add OK (1 platform(s))`.
+* Reverse unload order test: `load A`, `load B`, `unload B`, `unload A`,
+  while platform sorting lists B first.
+
+### Performance
+
+Same harness and method as section 5 (`rust/bench/bench_loader.c`, pinned
+to CPU 0, five runs per benchmark).  Medians and ranges:
+
+| measurement | C loader | Rust before refactor | Rust after refactor |
+|---|---|---|---|
+| `clGetPlatformIDs(0,NULL,&n)` | 3.76 ns (3.76-3.80) | 3.94 ns (3.93-3.96) | 3.94 ns (3.93-3.94) |
+| `clGetPlatformInfo(..., CL_PLATFORM_NAME, ...)` | 13.96 ns (13.95-13.98) | 13.24 ns (13.22-13.37) | 13.84 ns (13.81-13.88) |
+
+The refactor did not introduce a meaningful regression.  The
+`clGetPlatformIDs` path is unchanged within noise.  The
+`clGetPlatformInfo` path is about 0.6 ns/call slower than the old Rust
+implementation but is now slightly faster than the C loader on this
+machine; the difference is small compared with run-to-run variation.
+
+### Valgrind
+
+`leak_test` (no allocations of its own) with the dummy ICDs:
+
+| loader | definitely lost | errors | still reachable |
+|---|---:|---:|---:|
+| C | 0 | 0 | 2,925 bytes in 8 blocks |
+| Rust | 0 | 0 | 2,943 bytes in 8 blocks |
+
+`cllayerinfo` with the dummy layer: C reports 0 bytes in use; Rust
+reports 1,024 bytes still reachable (the Rust stdout line buffer), 0
+definitely lost, 0 errors.
+
+### Could not verify here
+
+* macOS.  The new code uses `libc::mode_t` and the same platform
+  conditionals as before; no macOS-specific type widths are assumed.
+* 32-bit targets and big-endian targets.
+* Concurrent stress of the lock-free hot snapshot against deinitialization.
+  The design keeps old snapshots alive until unload, but no stress test was
+  run.

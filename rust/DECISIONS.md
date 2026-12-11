@@ -80,3 +80,67 @@ written for reviewers; `REPORT.md` contains the verification results.
 * The port targets the same platforms as the C loader; it has only been
   exercised on Linux/aarch64 here.  macOS CI is provided but could not be run
   in this environment.
+
+## Unsafe-code containment (rust-port-unsafe branch)
+
+The original port mirrored the C file's global `static mut` variables and
+raw-pointer operations.  This revision separates the loader into three
+layers:
+
+* `ffi` is the only module that performs raw pointer dereferences, libc
+  calls, `dlopen`/`dlsym`, and type-erased function-address conversions.
+  It also owns the small FFI helper macros (`ffi_call!`, `ffi_read!`,
+  `ffi_write!`, `ffi_ref!`, `ffi_zeroed!`, `cstr_bytes!`, etc.).  Every
+  unsafe operation has a `// SAFETY:` comment.
+* `loader` contains the discovery, sorting, layer, platform bookkeeping and
+  unload-ordering logic.  It has no `unsafe` tokens; it calls the `ffi`
+  helpers and operates on owned `Vendor`, `Platform` and `Layer` values.
+* `generated.rs` contains the C ABI entry points.  The `ffi_fn!` macro
+  defines the actual `unsafe extern "system"` functions, so the generated
+  source contains no `unsafe` tokens.  Each invocation has a `// SAFETY:`
+  comment describing the C caller contract.
+
+### Global state
+
+There is no `static mut`.  Mutable state is owned by
+`SpinLock<LoaderState>`.  `SpinLock` is a small `UnsafeCell`-based lock in
+`sync.rs`; its only unsafe code is the `Sync` impl and the two accessor
+methods.  A spin lock was chosen over `std::sync::RwLock`/`Mutex` because
+the loader never calls vendor or layer code while holding the lock, and the
+standard locks cost roughly 14 ns per acquisition on the benchmark machine
+versus roughly 2-3 ns for the spin lock.  (An earlier prototype used
+`RwLock`; it was abandoned after measurement.)
+
+The dispatch hot path is lock-free.  `ffi::HotState` is an immutable
+snapshot containing the first layer's dispatch table (or the deinit table)
+and the platform handle list.  It is published through an `AtomicPtr`:
+
+* initialization builds the snapshot and stores it in `OWNED_HOT_STATE`
+  before publishing it in `HOT_STATE`;
+* deinitialization swaps `HOT_STATE` to a static deinit snapshot, so
+  readers that already loaded the old snapshot remain valid;
+* the owned snapshot is freed only by the library destructor, after the
+  active pointer is cleared.
+
+This avoids a lock on every OpenCL call while keeping the snapshot alive
+for any reader that raced with deinitialization.  `DEFAULT_PLATFORM` is a
+`OnceLock<Option<PlatformPtr>>`, and the debug/assume-extension flags are
+atomics or `OnceLock`s.
+
+### What remains unsafe and why
+
+* C ABI entry points must be `unsafe extern`: their arguments are raw
+  pointers whose validity is guaranteed by the OpenCL caller.
+* `ffi` contains 15 small unsafe blocks (macro definitions and the few
+  libc/raw-pointer operations) and 11 unsafe helper functions.  All have
+  `// SAFETY:` comments.
+* Function addresses are type-erased for the extension lookup table with a
+  single `transmute` in the `func_addr!` macro, and converted back with a
+  single `transmute_copy` in `fn_from_addr`.  Both are confined to `ffi`.
+* `DlHandle` and `PlatformPtr` have `Send`/`Sync` impls because they are
+  process-wide handles protected by the loader state lock.
+* `sync.rs` contains the `SpinLock` `Sync` impl and its two accessor
+  methods.
+
+`#![deny(unsafe_op_in_unsafe_fn)]` is enabled.  The crate builds with
+rustc 1.75 and no new dependencies.

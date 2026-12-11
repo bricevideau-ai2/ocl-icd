@@ -65,3 +65,21 @@ make distcheck DISTCHECK_CONFIGURE_FLAGS=--enable-rust-loader
 See `DECISIONS.md` and `REPORT.md`.  In short: debug logging is less detailed
 than the C loader, the port has only been run on Linux/aarch64 here, and the
 macOS CI job is provided but was not executable in this environment.
+
+## Implementation layout
+
+- `rust/src/lib.rs` — OpenCL types, constants, module declarations and the
+  library destructor.
+- `rust/src/ffi.rs` — the FFI boundary: libc/`dlopen` calls, raw-pointer
+  helpers, `DlHandle`, `PlatformPtr`, and the macros used by generated code.
+- `rust/src/loader.rs` — safe discovery, sorting, layer, platform and
+  teardown logic.
+- `rust/src/sync.rs` — the small spin lock protecting mutable loader state.
+- `rust/src/generated.rs` (generated at build time) — typed dispatch tables
+  and the C ABI entry points, produced by `gen_rust.rb` from
+  `ocl_interface.yaml`.
+
+The dispatch hot path uses an immutable, atomically published `HotState`
+snapshot, so normal OpenCL calls do not take the state lock.  See
+`DECISIONS.md` for the unsafe-containment design and `REPORT.md` for the
+measurements.
