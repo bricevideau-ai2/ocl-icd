@@ -150,39 +150,38 @@ pub struct cl_image_desc {
     pub buffer: cl_mem,
 }
 
-ffi::ffi_fn_type!(clIcdGetPlatformIDsKHR_fn(
-    cl_uint,
-    *mut cl_platform_id,
-    *mut cl_uint
-) -> cl_int);
-ffi::ffi_fn_type!(clIcdGetFunctionAddressForPlatformKHR_fn(
-    cl_platform_id,
-    *const c_char
-) -> *mut c_void);
-ffi::ffi_fn_type!(clIcdSetPlatformDispatchDataKHR_fn(
-    cl_platform_id,
-    *mut c_void
-) -> cl_int);
-ffi::ffi_fn_type!(clGetLayerInfo_fn(
-    cl_layer_info,
-    usize,
-    *mut c_void,
-    *mut usize
-) -> cl_int);
-ffi::ffi_fn_type!(clInitLayer_fn(
-    cl_uint,
-    *const _cl_icd_dispatch,
-    *mut cl_uint,
-    *mut *const _cl_icd_dispatch
-) -> cl_int);
-ffi::ffi_fn_type!(clInitLayerWithProperties_fn(
-    cl_uint,
-    *const _cl_icd_dispatch,
-    *mut cl_uint,
-    *mut *const _cl_icd_dispatch,
-    *const cl_layer_properties
-) -> cl_int);
-ffi::ffi_fn_type!(clDeinitLayer_fn() -> cl_int);
+pub type clIcdGetPlatformIDsKHR_fn = unsafe extern "system" fn(
+    num_entries: cl_uint,
+    platforms: *mut cl_platform_id,
+    num_platforms: *mut cl_uint,
+) -> cl_int;
+pub type clIcdGetFunctionAddressForPlatformKHR_fn = unsafe extern "system" fn(
+    platform: cl_platform_id,
+    func_name: *const c_char,
+) -> *mut c_void;
+pub type clIcdSetPlatformDispatchDataKHR_fn =
+    unsafe extern "system" fn(platform: cl_platform_id, disp_data: *mut c_void) -> cl_int;
+
+pub type clGetLayerInfo_fn = unsafe extern "system" fn(
+    param_name: cl_layer_info,
+    param_value_size: usize,
+    param_value: *mut c_void,
+    param_value_size_ret: *mut usize,
+) -> cl_int;
+pub type clInitLayer_fn = unsafe extern "system" fn(
+    num_entries: cl_uint,
+    target_dispatch: *const _cl_icd_dispatch,
+    num_entries_ret: *mut cl_uint,
+    layer_dispatch: *mut *const _cl_icd_dispatch,
+) -> cl_int;
+pub type clInitLayerWithProperties_fn = unsafe extern "system" fn(
+    num_entries: cl_uint,
+    target_dispatch: *const _cl_icd_dispatch,
+    num_entries_ret: *mut cl_uint,
+    layer_dispatch: *mut *const _cl_icd_dispatch,
+    properties: *const cl_layer_properties,
+) -> cl_int;
+pub type clDeinitLayer_fn = unsafe extern "system" fn() -> cl_int;
 
 
 #[macro_export]

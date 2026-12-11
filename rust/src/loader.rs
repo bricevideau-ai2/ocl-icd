@@ -236,6 +236,11 @@ fn open_driver(state: &mut LoaderState, dir_path: Option<&[u8]>, file_path: &[u8
     }
 }
 
+/// Query a platform string from a vendor.
+///
+/// # Safety
+/// `plt_info` must be the vendor's clGetPlatformInfo entry point and `pid`
+/// must be a platform handle returned by that vendor.
 fn query_platform_string(
     plt_info: clGetPlatformInfo_fn,
     pid: PlatformPtr,
@@ -243,20 +248,26 @@ fn query_platform_string(
     sname: &str,
 ) -> Option<Vec<u8>> {
     let mut size: usize = 0;
-    let error = ffi::ffi_call!(plt_info, pid.as_raw(), param, 0, null_mut(), &mut size);
+    // SAFETY: plt_info is the vendor's clGetPlatformInfo entry point, pid is
+    // a valid platform handle, and size is a valid out-parameter.
+    let error = unsafe { plt_info(pid.as_raw(), param, 0, null_mut(), &mut size) };
     if error != CL_SUCCESS {
         debug!(1, "Error {} while requesting {} in platform {:p}", error, sname, pid.as_raw());
         return None;
     }
     let mut value = vec![0u8; size.max(1)];
-    let error = ffi::ffi_call!(
-        plt_info,
-        pid.as_raw(),
-        param,
-        size,
-        value.as_mut_ptr() as *mut c_void,
-        null_mut()
-    );
+    // SAFETY: plt_info is the vendor's clGetPlatformInfo entry point, pid is
+    // a valid platform handle, and value has room for the size reported by
+    // the first query.
+    let error = unsafe {
+        plt_info(
+            pid.as_raw(),
+            param,
+            size,
+            value.as_mut_ptr() as *mut c_void,
+            null_mut(),
+        )
+    };
     if error != CL_SUCCESS {
         debug!(1, "Error {} while requesting {} in platform {:p}", error, sname, pid.as_raw());
         return None;
@@ -274,37 +285,48 @@ fn count_devices(platform: &mut Platform) {
     platform.ncpus = 0;
     platform.ndevs = 0;
     let dispatch = ffi::dispatch_for_platform(platform.pid);
-    let get_device_ids = ffi::ffi_ref!(dispatch).clGetDeviceIDs.unwrap();
-    let mut error = ffi::ffi_call!(
-        get_device_ids,
-        platform.pid.as_raw(),
-        CL_DEVICE_TYPE_GPU,
-        0,
-        null_mut(),
-        &mut platform.ngpus
-    );
+    // SAFETY: dispatch is the platform's dispatch table, obtained from a
+    // valid PlatformPtr; the vendor library is loaded.
+    let get_device_ids = unsafe { (*dispatch).clGetDeviceIDs.unwrap() };
+    // SAFETY: get_device_ids is the vendor's clGetDeviceIDs entry point,
+    // platform.pid is valid, and ngpus is a valid out-parameter.
+    let mut error = unsafe {
+        get_device_ids(
+            platform.pid.as_raw(),
+            CL_DEVICE_TYPE_GPU,
+            0,
+            null_mut(),
+            &mut platform.ngpus,
+        )
+    };
     if error != CL_SUCCESS && error != CL_DEVICE_NOT_FOUND {
         debug!(1, "Error {} while counting GPU devices in platform {:p}", error, platform.pid.as_raw());
     }
-    error = ffi::ffi_call!(
-        get_device_ids,
-        platform.pid.as_raw(),
-        CL_DEVICE_TYPE_CPU,
-        0,
-        null_mut(),
-        &mut platform.ncpus
-    );
+    // SAFETY: get_device_ids is the vendor's clGetDeviceIDs entry point,
+    // platform.pid is valid, and ncpus is a valid out-parameter.
+    error = unsafe {
+        get_device_ids(
+            platform.pid.as_raw(),
+            CL_DEVICE_TYPE_CPU,
+            0,
+            null_mut(),
+            &mut platform.ncpus,
+        )
+    };
     if error != CL_SUCCESS && error != CL_DEVICE_NOT_FOUND {
         debug!(1, "Error {} while counting CPU devices in platform {:p}", error, platform.pid.as_raw());
     }
-    error = ffi::ffi_call!(
-        get_device_ids,
-        platform.pid.as_raw(),
-        CL_DEVICE_TYPE_ALL,
-        0,
-        null_mut(),
-        &mut platform.ndevs
-    );
+    // SAFETY: get_device_ids is the vendor's clGetDeviceIDs entry point,
+    // platform.pid is valid, and ndevs is a valid out-parameter.
+    error = unsafe {
+        get_device_ids(
+            platform.pid.as_raw(),
+            CL_DEVICE_TYPE_ALL,
+            0,
+            null_mut(),
+            &mut platform.ndevs,
+        )
+    };
     if error != CL_SUCCESS && error != CL_DEVICE_NOT_FOUND {
         debug!(1, "Error {} while counting ALL devices in platform {:p}", error, platform.pid.as_raw());
     }
@@ -348,23 +370,41 @@ fn find_and_check_platforms(state: &mut LoaderState, num_icds: usize) {
             Some(handle) => handle,
             None => continue,
         };
-        let ext_fn = ffi::fn_from_addr_typed!(
-            ffi::get_function_addr(&handle, None, b"clGetExtensionFunctionAddress\0"),
-            clGetExtensionFunctionAddress_fn
-        );
-        let plt_fn = ffi::fn_from_addr_typed!(
-            ffi::get_function_addr(&handle, ext_fn, b"clIcdGetPlatformIDsKHR\0"),
-            clIcdGetPlatformIDsKHR_fn
-        );
+        // SAFETY: ext_fn is the vendor's clGetExtensionFunctionAddress
+        // entry point (or null for the first lookup), and the requested
+        // symbol's declared signature matches the type alias.
+        let ext_fn = unsafe {
+            ffi::fn_from_addr::<clGetExtensionFunctionAddress_fn>(ffi::get_function_addr(
+                &handle,
+                None,
+                b"clGetExtensionFunctionAddress\0",
+            ))
+        };
+        // SAFETY: ext_fn is the vendor's clGetExtensionFunctionAddress
+        // entry point (or null), and clIcdGetPlatformIDsKHR_fn is the
+        // declared signature of the requested symbol.
+        let plt_fn = unsafe {
+            ffi::fn_from_addr::<clIcdGetPlatformIDsKHR_fn>(ffi::get_function_addr(
+                &handle,
+                ext_fn,
+                b"clIcdGetPlatformIDsKHR\0",
+            ))
+        };
         if ext_fn.is_none() || plt_fn.is_none() {
             debug!(1, "Missing symbols in ICD, skipping it");
             handle.leak();
             continue;
         }
-        let mut plt_info = ffi::fn_from_addr_typed!(
-            ffi::get_function_addr(&handle, ext_fn, b"clGetPlatformInfo\0"),
-            clGetPlatformInfo_fn
-        );
+        // SAFETY: ext_fn is the vendor's clGetExtensionFunctionAddress
+        // entry point (or null), and clGetPlatformInfo_fn is the declared
+        // signature of the requested symbol.
+        let mut plt_info = unsafe {
+            ffi::fn_from_addr::<clGetPlatformInfo_fn>(ffi::get_function_addr(
+                &handle,
+                ext_fn,
+                b"clGetPlatformInfo\0",
+            ))
+        };
         if plt_info.is_none() {
             match assume_icd_extension() {
                 ASSUME_ICD_EXTENSION_NO => {
@@ -379,37 +419,56 @@ fn find_and_check_platforms(state: &mut LoaderState, num_icds: usize) {
             }
         }
         let mut num_platforms: cl_uint = 0;
-        let error = ffi::ffi_call!(plt_fn.unwrap(), 0, null_mut(), &mut num_platforms);
+        // SAFETY: plt_fn is the vendor's clIcdGetPlatformIDsKHR entry point
+        // and num_platforms is a valid out-parameter.
+        let error = unsafe { plt_fn.unwrap()(0, null_mut(), &mut num_platforms) };
         if error != CL_SUCCESS || num_platforms == 0 {
             debug!(2, "No platform in ICD, skipping it");
             handle.leak();
             continue;
         }
         let mut raw_platforms = vec![null_mut(); num_platforms as usize];
-        let error = ffi::ffi_call!(
-            plt_fn.unwrap(),
-            num_platforms,
-            raw_platforms.as_mut_ptr(),
-            null_mut()
-        );
+        // SAFETY: plt_fn is the vendor's clIcdGetPlatformIDsKHR entry point
+        // and raw_platforms has room for num_platforms handles.
+        let error = unsafe {
+            plt_fn.unwrap()(
+                num_platforms,
+                raw_platforms.as_mut_ptr(),
+                null_mut(),
+            )
+        };
         if error != CL_SUCCESS {
             debug!(1, "Error in loading ICD platforms, skipping ICD");
             handle.leak();
             continue;
         }
-        let platforms = ffi::platforms_from_raw(&raw_platforms);
-        let pltfn_fn = ffi::fn_from_addr_typed!(
-            ffi::get_function_addr(
-                &handle,
-                ext_fn,
-                b"clIcdGetFunctionAddressForPlatformKHR\0"
-            ),
-            clIcdGetFunctionAddressForPlatformKHR_fn
-        );
-        let spltdd_fn = ffi::fn_from_addr_typed!(
-            ffi::get_function_addr(&handle, ext_fn, b"clIcdSetPlatformDispatchDataKHR\0"),
-            clIcdSetPlatformDispatchDataKHR_fn
-        );
+        // SAFETY: raw_platforms was filled by the vendor's
+        // clIcdGetPlatformIDsKHR with num_platforms valid handles.
+        let platforms = unsafe { ffi::platforms_from_raw(&raw_platforms) };
+        // SAFETY: ext_fn is the vendor's clGetExtensionFunctionAddress
+        // entry point (or null), and the type alias is the declared
+        // signature of the requested symbol.
+        let pltfn_fn = unsafe {
+            ffi::fn_from_addr::<clIcdGetFunctionAddressForPlatformKHR_fn>(
+                ffi::get_function_addr(
+                    &handle,
+                    ext_fn,
+                    b"clIcdGetFunctionAddressForPlatformKHR\0",
+                ),
+            )
+        };
+        // SAFETY: ext_fn is the vendor's clGetExtensionFunctionAddress
+        // entry point (or null), and the type alias is the declared
+        // signature of the requested symbol.
+        let spltdd_fn = unsafe {
+            ffi::fn_from_addr::<clIcdSetPlatformDispatchDataKHR_fn>(
+                ffi::get_function_addr(
+                    &handle,
+                    ext_fn,
+                    b"clIcdSetPlatformDispatchDataKHR\0",
+                ),
+            )
+        };
         let mut num_valid_platforms: cl_uint = 0;
         for (j, pid) in platforms.into_iter().enumerate() {
             debug!(2, "Checking platform {}", j);
@@ -439,18 +498,30 @@ fn find_and_check_platforms(state: &mut LoaderState, num_icds: usize) {
                 let mut data = Box::new(_cl_disp_data {
                     dispatch: _cl_icd_dispatch::zeroed(),
                 });
-                _populate_dispatch_table(pid, pltfn_fn.unwrap(), &mut data.dispatch);
-                ffi::ffi_call!(
-                    spltdd_fn.unwrap(),
-                    pid.as_raw(),
-                    &mut *data as *mut _cl_disp_data as *mut c_void
-                );
+                // SAFETY: pltfn_fn is the vendor's
+                // clIcdGetFunctionAddressForPlatformKHR entry point and pid
+                // is a platform handle returned by that vendor.
+                unsafe {
+                    _populate_dispatch_table(pid, pltfn_fn.unwrap(), &mut data.dispatch)
+                };
+                // SAFETY: spltdd_fn is the vendor's
+                // clIcdSetPlatformDispatchDataKHR entry point, pid is a
+                // valid platform handle, and data is the dispatch-data
+                // allocation owned by this platform.
+                unsafe {
+                    spltdd_fn.unwrap()(
+                        pid.as_raw(),
+                        &mut *data as *mut _cl_disp_data as *mut c_void,
+                    )
+                };
                 platform.disp_data = Some(data);
                 debug!(2, "Found icd 2 platform, using loader managed dispatch");
             }
             if plt_info.is_none() {
                 let dispatch = ffi::dispatch_for_platform(pid);
-                plt_info = ffi::ffi_ref!(dispatch).clGetPlatformInfo;
+                // SAFETY: dispatch is the platform's dispatch table, obtained
+                // from a valid PlatformPtr; the vendor library is loaded.
+                plt_info = unsafe { (*dispatch).clGetPlatformInfo };
                 if plt_info.is_none() {
                     debug!(1, "Missing clGetPlatformInfo even in ICD dispatch table, skipping it");
                     continue;
@@ -458,12 +529,17 @@ fn find_and_check_platforms(state: &mut LoaderState, num_icds: usize) {
             }
             match assume_icd_extension() {
                 ASSUME_ICD_EXTENSION_NO => {
-                    let param = match query_platform_string(
-                        plt_info.unwrap(),
-                        pid,
-                        CL_PLATFORM_EXTENSIONS,
-                        "extensions",
-                    ) {
+                    // SAFETY: plt_info is the vendor's clGetPlatformInfo
+                    // entry point and pid is a platform handle returned by
+                    // that vendor.
+                    let param = match unsafe {
+                        query_platform_string(
+                            plt_info.unwrap(),
+                            pid,
+                            CL_PLATFORM_EXTENSIONS,
+                            "extensions",
+                        )
+                    } {
                         Some(param) => param,
                         None => {
                             debug!(1, "Skipping platform {}", j);
@@ -480,14 +556,18 @@ fn find_and_check_platforms(state: &mut LoaderState, num_icds: usize) {
                         continue;
                     }
                     if has_unloadable {
-                        ffi::ffi_call!(
-                            plt_info.unwrap(),
-                            pid.as_raw(),
-                            CL_PLATFORM_UNLOADABLE_KHR,
-                            size_of::<cl_bool>(),
-                            &mut platform.unloadable as *mut cl_bool as *mut c_void,
-                            null_mut()
-                        );
+                        // SAFETY: plt_info is the vendor's clGetPlatformInfo
+                        // entry point, pid is valid, and unloadable points to
+                        // a cl_bool-sized writable allocation.
+                        unsafe {
+                            plt_info.unwrap()(
+                                pid.as_raw(),
+                                CL_PLATFORM_UNLOADABLE_KHR,
+                                size_of::<cl_bool>(),
+                                &mut platform.unloadable as *mut cl_bool as *mut c_void,
+                                null_mut(),
+                            )
+                        };
                     }
                 }
                 ASSUME_ICD_EXTENSION_YES => {
@@ -495,12 +575,16 @@ fn find_and_check_platforms(state: &mut LoaderState, num_icds: usize) {
                 }
                 _ => {}
             }
-            let suffix = match query_platform_string(
-                plt_info.unwrap(),
-                pid,
-                CL_PLATFORM_ICD_SUFFIX_KHR,
-                "suffix",
-            ) {
+            // SAFETY: plt_info is the vendor's clGetPlatformInfo entry point
+            // and pid is a platform handle returned by that vendor.
+            let suffix = match unsafe {
+                query_platform_string(
+                    plt_info.unwrap(),
+                    pid,
+                    CL_PLATFORM_ICD_SUFFIX_KHR,
+                    "suffix",
+                )
+            } {
                 Some(suffix) => suffix,
                 None => {
                     debug!(1, "Skipping platform {}", j);
@@ -559,7 +643,10 @@ fn init_layer(state: &mut LoaderState, layer_path: &[u8]) {
         }
         current = layer.next.as_deref();
     }
-    let layer_info = ffi::dlsym_fn!(handle, b"clGetLayerInfo\0", clGetLayerInfo_fn);
+    // SAFETY: handle is a live dlopen handle for the layer; clGetLayerInfo
+    // is a NUL-terminated symbol name and clGetLayerInfo_fn is its declared
+    // signature.
+    let layer_info = unsafe { handle.dlsym_typed::<clGetLayerInfo_fn>(b"clGetLayerInfo\0") };
     if layer_info.is_none() {
         handle.close();
         debug!(1, "Layer: {} was rejected", String::from_utf8_lossy(layer_path));
@@ -569,33 +656,46 @@ fn init_layer(state: &mut LoaderState, layer_path: &[u8]) {
     let mut init_layer_with_properties_fn: Option<clInitLayerWithProperties_fn> = None;
     let mut deinit_layer_fn: Option<clDeinitLayer_fn> = None;
     if FORCE_LEGACY_TERMINATION.load(Ordering::Acquire) {
-        init_layer_fn = ffi::dlsym_fn!(handle, b"clInitLayer\0", clInitLayer_fn);
+        // SAFETY: handle is a live dlopen handle for the layer; clInitLayer
+        // is a NUL-terminated symbol name and clInitLayer_fn is its declared
+        // signature.
+        init_layer_fn = unsafe { handle.dlsym_typed::<clInitLayer_fn>(b"clInitLayer\0") };
         if init_layer_fn.is_none() {
             handle.close();
             debug!(1, "Layer: {} was rejected", String::from_utf8_lossy(layer_path));
             return;
         }
     } else {
-        init_layer_with_properties_fn = ffi::dlsym_fn!(
-            handle,
-            b"clInitLayerWithProperties\0",
-            clInitLayerWithProperties_fn
-        );
+        // SAFETY: handle is a live dlopen handle for the layer;
+        // clInitLayerWithProperties is a NUL-terminated symbol name and
+        // clInitLayerWithProperties_fn is its declared signature.
+        init_layer_with_properties_fn = unsafe {
+            handle.dlsym_typed::<clInitLayerWithProperties_fn>(
+                b"clInitLayerWithProperties\0",
+            )
+        };
         if init_layer_with_properties_fn.is_none() {
             handle.close();
             debug!(1, "Layer: {} was rejected", String::from_utf8_lossy(layer_path));
             return;
         }
-        deinit_layer_fn = ffi::dlsym_fn!(handle, b"clDeinitLayer\0", clDeinitLayer_fn);
+        deinit_layer_fn =
+            // SAFETY: handle is a live dlopen handle for the layer;
+            // clDeinitLayer is a NUL-terminated symbol name and
+            // clDeinitLayer_fn is its declared signature.
+            unsafe { handle.dlsym_typed::<clDeinitLayer_fn>(b"clDeinitLayer\0") };
     }
     let mut layer_version: cl_layer_api_version = 0;
-    let err = ffi::ffi_call!(
-        layer_info.unwrap(),
-        CL_LAYER_API_VERSION,
-        size_of::<cl_layer_api_version>(),
-        &mut layer_version as *mut cl_layer_api_version as *mut c_void,
-        null_mut()
-    );
+    // SAFETY: layer_info is the layer's clGetLayerInfo entry point and
+    // layer_version is a valid cl_layer_api_version out-parameter.
+    let err = unsafe {
+        layer_info.unwrap()(
+            CL_LAYER_API_VERSION,
+            size_of::<cl_layer_api_version>(),
+            &mut layer_version as *mut cl_layer_api_version as *mut c_void,
+            null_mut(),
+        )
+    };
     if err != CL_SUCCESS {
         handle.close();
         debug!(1, "Layer: {} api version could not be queried", String::from_utf8_lossy(layer_path));
@@ -613,22 +713,31 @@ fn init_layer(state: &mut LoaderState, layer_path: &[u8]) {
     let mut layer_dispatch: *const _cl_icd_dispatch = null();
     let mut layer_dispatch_num_entries: cl_uint = 0;
     let err = if FORCE_LEGACY_TERMINATION.load(Ordering::Acquire) {
-        ffi::ffi_call!(
-            init_layer_fn.unwrap(),
-            (OCL_ICD_LAST_FUNCTION + 1) as cl_uint,
-            target_dispatch,
-            &mut layer_dispatch_num_entries,
-            &mut layer_dispatch
-        )
+        // SAFETY: init_layer_fn is the layer's clInitLayer entry point;
+        // target_dispatch is the loader's dispatch table, and the two
+        // out-parameters are valid.
+        unsafe {
+            init_layer_fn.unwrap()(
+                (OCL_ICD_LAST_FUNCTION + 1) as cl_uint,
+                target_dispatch,
+                &mut layer_dispatch_num_entries,
+                &mut layer_dispatch,
+            )
+        }
     } else {
-        ffi::ffi_call!(
-            init_layer_with_properties_fn.unwrap(),
-            (OCL_ICD_LAST_FUNCTION + 1) as cl_uint,
-            target_dispatch,
-            &mut layer_dispatch_num_entries,
-            &mut layer_dispatch,
-            null()
-        )
+        // SAFETY: init_layer_with_properties_fn is the layer's
+        // clInitLayerWithProperties entry point; target_dispatch is the
+        // loader's dispatch table, the out-parameters are valid, and a null
+        // properties list is accepted by the layer interface.
+        unsafe {
+            init_layer_with_properties_fn.unwrap()(
+                (OCL_ICD_LAST_FUNCTION + 1) as cl_uint,
+                target_dispatch,
+                &mut layer_dispatch_num_entries,
+                &mut layer_dispatch,
+                null(),
+            )
+        }
     };
     if err != CL_SUCCESS || layer_dispatch.is_null() || layer_dispatch_num_entries == 0 {
         handle.close();
@@ -636,8 +745,14 @@ fn init_layer(state: &mut LoaderState, layer_path: &[u8]) {
         return;
     }
     let limit = (layer_dispatch_num_entries as usize).min(OCL_ICD_LAST_FUNCTION + 1);
-    let mut dispatch = ffi::ffi_ref!(target_dispatch).clone();
-    dispatch.overlay_entries(ffi::ffi_ref!(layer_dispatch), limit);
+    // SAFETY: target_dispatch points to master_dispatch or the previous
+    // layer's dispatch table, both owned by loader state and valid for the
+    // duration of layer initialization.
+    let mut dispatch = unsafe { &*target_dispatch }.clone();
+    // SAFETY: layer_dispatch was returned by the layer's clInitLayer and is
+    // valid for the number of entries reported by the layer; limit is clamped
+    // to the loader's dispatch table size.
+    dispatch.overlay_entries(unsafe { &*layer_dispatch }, limit);
     let name_len = layer_path
         .iter()
         .position(|&b| b == 0)
@@ -882,7 +997,9 @@ pub(crate) fn _deinitClIcd_no_inline() {
     let mut current = head_layer;
     while let Some(mut layer) = current {
         if let Some(deinit) = layer.layer_deinit_fn_ptr {
-            let err = ffi::ffi_call!(deinit);
+            // SAFETY: deinit is the layer's clDeinitLayer entry point, if
+            // the layer provided one.
+            let err = unsafe { deinit() };
             if err != CL_SUCCESS {
                 debug!(1, "Layer deinit returned error");
             }
@@ -937,7 +1054,9 @@ pub(crate) fn _destroyClIcd() {
     drop(first_layer);
     drop(icds);
     drop(picds);
-    ffi::free_hot_state();
+    // SAFETY: this is the library destructor; no further API calls can
+    // occur after it returns, and no other thread is in the loader.
+    unsafe { ffi::free_hot_state() };
 }
 
 /// Entry point used by the small C `cllayerinfo` launcher.
@@ -967,27 +1086,35 @@ pub extern "C" fn ocl_icd_rust_cllayerinfo() -> c_int {
         println!("{}:", name);
         if let Some(info) = info {
             let mut api_version: cl_layer_api_version = 0;
-            let error = ffi::ffi_call!(
-                info,
-                CL_LAYER_API_VERSION,
-                size_of::<cl_layer_api_version>(),
-                &mut api_version as *mut cl_layer_api_version as *mut c_void,
-                null_mut()
-            );
+            // SAFETY: info is the layer's clGetLayerInfo entry point and
+            // api_version is a valid cl_layer_api_version out-parameter.
+            let error = unsafe {
+                info(
+                    CL_LAYER_API_VERSION,
+                    size_of::<cl_layer_api_version>(),
+                    &mut api_version as *mut cl_layer_api_version as *mut c_void,
+                    null_mut(),
+                )
+            };
             if error == CL_SUCCESS {
                 println!("\tCL_LAYER_API_VERSION: {}", api_version);
             }
             let mut size: usize = 0;
-            let error = ffi::ffi_call!(info, CL_LAYER_NAME, 0, null_mut(), &mut size);
+            // SAFETY: info is the layer's clGetLayerInfo entry point and size
+            // is a valid usize out-parameter.
+            let error = unsafe { info(CL_LAYER_NAME, 0, null_mut(), &mut size) };
             if error == CL_SUCCESS {
                 let mut buffer = vec![0u8; size.max(1)];
-                let error = ffi::ffi_call!(
-                    info,
-                    CL_LAYER_NAME,
-                    size,
-                    buffer.as_mut_ptr() as *mut c_void,
-                    null_mut()
-                );
+                // SAFETY: info is the layer's clGetLayerInfo entry point and
+                // buffer has room for the size reported by the first query.
+                let error = unsafe {
+                    info(
+                        CL_LAYER_NAME,
+                        size,
+                        buffer.as_mut_ptr() as *mut c_void,
+                        null_mut(),
+                    )
+                };
                 if error == CL_SUCCESS {
                     let end = buffer
                         .iter()

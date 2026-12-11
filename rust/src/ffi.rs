@@ -1,128 +1,17 @@
 //! FFI boundary layer.
 //!
 //! Every raw pointer dereference, `dlopen`/`dlsym` call and libc interaction
-//! in the loader is contained in this module (or in the small macros it
-//! exports).  The rest of the crate operates on the safe wrappers and macros
-//! defined here.
+//! in the loader is either in this module or in an explicit `unsafe` block
+//! at the call site in `loader`/`generated`.  There are no macros hiding
+//! unsafe operations: `grep -n unsafe` shows every site.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::mem::transmute_copy;
 use std::os::raw::{c_char, c_int, c_long, c_void};
 use std::ptr::null_mut;
 
 use crate::loader;
 use crate::*;
-
-/// Call an unsafe C function pointer.
-macro_rules! ffi_call {
-    ($f:expr $(, $arg:expr)* $(,)?) => {{
-        // SAFETY: the caller guarantees that the function pointer is valid
-        // and that the arguments satisfy the callee's C contract.
-        unsafe { $f($($arg),*) }
-    }};
-}
-pub(crate) use ffi_call;
-
-/// Read a raw pointer.
-macro_rules! ffi_read {
-    ($p:expr) => {{
-        // SAFETY: the caller guarantees that the pointer is valid for reads.
-        unsafe { *$p }
-    }};
-}
-pub(crate) use ffi_read;
-
-/// Write a raw pointer.
-macro_rules! ffi_write {
-    ($p:expr, $v:expr) => {{
-        // SAFETY: the caller guarantees that the pointer is valid for writes.
-        unsafe { *$p = $v }
-    }};
-}
-pub(crate) use ffi_write;
-
-/// Borrow a raw pointer.
-macro_rules! ffi_ref {
-    ($p:expr) => {{
-        // SAFETY: the caller guarantees that the pointer is non-null, aligned
-        // and valid for the lifetime of the returned reference.
-        unsafe { &*$p }
-    }};
-}
-pub(crate) use ffi_ref;
-
-/// Allocate an all-zero value.
-macro_rules! ffi_zeroed {
-    () => {{
-        // SAFETY: the caller guarantees that an all-zero bit pattern is valid
-        // for the inferred type.
-        unsafe { std::mem::zeroed() }
-    }};
-}
-pub(crate) use ffi_zeroed;
-
-/// Copy bytes into a C buffer.
-macro_rules! copy_to_raw {
-    ($dst:expr, $src:expr) => {{
-        // SAFETY: the caller guarantees that the destination is valid for
-        // `$src.len()` bytes and does not overlap the source.
-        unsafe {
-            std::ptr::copy_nonoverlapping($src.as_ptr(), $dst as *mut u8, $src.len())
-        }
-    }};
-}
-pub(crate) use copy_to_raw;
-
-/// Borrow a NUL-terminated C string.
-macro_rules! cstr_bytes {
-    ($p:expr) => {{
-        // SAFETY: the caller guarantees that the pointer refers to a valid
-        // NUL-terminated string.
-        unsafe { ::std::ffi::CStr::from_ptr($p).to_bytes() }
-    }};
-}
-pub(crate) use cstr_bytes;
-
-/// Resolve a typed function from a raw address.
-macro_rules! fn_from_addr_typed {
-    ($addr:expr, $ty:ty) => {{
-        // SAFETY: the caller guarantees that the address is null or a valid
-        // entry point whose signature is exactly `$ty`.
-        unsafe { $crate::ffi::fn_from_addr::<$ty>($addr) }
-    }};
-}
-pub(crate) use fn_from_addr_typed;
-
-/// Resolve a typed function from a library symbol.
-macro_rules! dlsym_fn {
-    ($handle:expr, $name:literal, $ty:ty) => {{
-        // SAFETY: the caller passes a live library handle, a NUL-terminated
-        // symbol name and the exact type of that symbol.
-        unsafe { $handle.dlsym_typed::<$ty>($name) }
-    }};
-}
-pub(crate) use dlsym_fn;
-
-/// Obtain the dispatch table for an OpenCL object.
-macro_rules! dispatch_for {
-    ($obj:expr) => {{
-        // SAFETY: the caller guarantees that the object is a valid OpenCL
-        // object whose vendor library is still loaded.
-        unsafe { $crate::ffi::dispatch_for_object_raw($obj) }
-    }};
-}
-pub(crate) use dispatch_for;
-
-/// Define an OpenCL C function pointer type.
-macro_rules! ffi_fn_type {
-    ($name:ident($($ty:ty),* $(,)?) -> $ret:ty) => {
-        pub type $name = unsafe extern "system" fn($($ty),*) -> $ret;
-    };
-    ($name:ident($($ty:ty),* $(,)?)) => {
-        pub type $name = unsafe extern "system" fn($($ty),*);
-    };
-}
-pub(crate) use ffi_fn_type;
 
 /// Type of an unimplemented dispatch slot.
 pub type UnknownDispatchFn = unsafe extern "system" fn() -> cl_int;
@@ -137,21 +26,6 @@ pub type MemObjectNotifyFn = unsafe extern "system" fn(cl_mem, *mut c_void);
 pub type SVMFreeFn =
     unsafe extern "system" fn(cl_command_queue, u32, *mut *mut c_void, *mut c_void);
 pub type ContextDestructorFn = unsafe extern "system" fn(cl_context, *mut c_void);
-
-/// Define an OpenCL C ABI entry point.
-macro_rules! ffi_fn {
-    ($(#[$meta:meta])* fn $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty {
-        $($body:tt)*
-    }) => {
-        $(#[$meta])*
-        // SAFETY: generated C ABI entry point.  The caller must uphold the
-        // OpenCL argument contract.
-        pub unsafe extern "system" fn $name($($arg : $ty),*) -> $ret {
-            $($body)*
-        }
-    };
-}
-pub(crate) use ffi_fn;
 
 /// Convert a raw address to a typed function pointer.
 ///
@@ -183,7 +57,9 @@ unsafe impl Sync for DlHandle {}
 impl DlHandle {
     pub(crate) fn open(path: &[u8]) -> Option<Self> {
         with_cpath(path, |cpath| {
-            let raw = ffi_call!(libc::dlopen, cpath, libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            // SAFETY: cpath is a NUL-terminated path built by with_cpath;
+            // dlopen does not retain it after returning.
+            let raw = unsafe { libc::dlopen(cpath, libc::RTLD_LAZY | libc::RTLD_LOCAL) };
             if raw.is_null() {
                 None
             } else {
@@ -198,7 +74,9 @@ impl DlHandle {
 
     pub(crate) fn close(&mut self) {
         if !self.raw.is_null() {
-            ffi_call!(libc::dlclose, self.raw);
+            // SAFETY: raw is a live dlopen handle and is cleared immediately
+            // afterwards, so it cannot be closed twice.
+            unsafe { libc::dlclose(self.raw) };
             self.raw = null_mut();
         }
     }
@@ -214,7 +92,9 @@ impl DlHandle {
     // SAFETY: the caller guarantees the symbol name is NUL-terminated and the
     // handle is live.
     pub(crate) unsafe fn dlsym_raw(&self, name: &[u8]) -> *mut c_void {
-        ffi_call!(libc::dlsym, self.raw, name.as_ptr() as *const c_char)
+        // SAFETY: the caller guarantees name is NUL-terminated and self is
+        // a live dlopen handle.
+        unsafe { libc::dlsym(self.raw, name.as_ptr() as *const c_char) }
     }
 
     /// Resolve a typed function symbol.
@@ -225,7 +105,9 @@ impl DlHandle {
     // SAFETY: the caller guarantees the symbol name is NUL-terminated and the
     // symbol has the exact signature of `T`.
     pub(crate) unsafe fn dlsym_typed<T: Copy>(&self, name: &[u8]) -> Option<T> {
-        ffi_call!(fn_from_addr::<T>, ffi_call!(DlHandle::dlsym_raw, self, name))
+        // SAFETY: the caller guarantees name is NUL-terminated, self is a
+        // live dlopen handle, and the symbol has the exact signature of T.
+        unsafe { fn_from_addr::<T>(DlHandle::dlsym_raw(self, name)) }
     }
 }
 
@@ -262,11 +144,15 @@ impl PlatformPtr {
 }
 
 /// Convert a vendor-provided platform array to safe handles.
-pub(crate) fn platforms_from_raw(raw: &[cl_platform_id]) -> Vec<PlatformPtr> {
+///
+/// # Safety
+/// Every entry of `raw` must be a platform handle returned by a loaded
+/// vendor's clIcdGetPlatformIDsKHR.
+pub(crate) unsafe fn platforms_from_raw(raw: &[cl_platform_id]) -> Vec<PlatformPtr> {
     raw.iter()
         .map(|&p| {
-            // SAFETY: the values came from clIcdGetPlatformIDsKHR, whose
-            // contract requires valid platform handles.
+            // SAFETY: p is an entry of raw, and the caller guarantees every
+            // entry is a live platform handle returned by the vendor.
             unsafe { PlatformPtr::from_raw(p) }
         })
         .collect()
@@ -278,11 +164,15 @@ pub(crate) fn khr_icd2_has_tag(pid: PlatformPtr) -> bool {
     if pid.is_null() {
         return false;
     }
-    let dispatch = ffi_ref!(pid).dispatch;
+    // SAFETY: PlatformPtr values are only created from live vendor platforms
+    // by platforms_from_raw; the vendor remains loaded while the handle is
+    // reachable from loader state.
+    let dispatch = unsafe { (*pid).dispatch };
     if dispatch.is_null() {
         return false;
     }
-    ffi_ref!(dispatch).clGetPlatformIDs.map_or(0, |f| f as usize) == CL_ICD2_TAG_KHR
+    // SAFETY: dispatch is the vendor's dispatch table for this platform.
+    unsafe { (*dispatch).clGetPlatformIDs }.map_or(0, |f| f as usize) == CL_ICD2_TAG_KHR
 }
 
 /// Check the `clUnloadCompiler` tag of a `cl_khr_icd2` platform.
@@ -291,11 +181,15 @@ pub(crate) fn khr_icd2_has_unload_compiler_tag(pid: PlatformPtr) -> bool {
     if pid.is_null() {
         return false;
     }
-    let dispatch = ffi_ref!(pid).dispatch;
+    // SAFETY: PlatformPtr values are only created from live vendor platforms
+    // by platforms_from_raw; the vendor remains loaded while the handle is
+    // reachable from loader state.
+    let dispatch = unsafe { (*pid).dispatch };
     if dispatch.is_null() {
         return false;
     }
-    ffi_ref!(dispatch).clUnloadCompiler.map_or(0, |f| f as usize) == CL_ICD2_TAG_KHR
+    // SAFETY: dispatch is the vendor's dispatch table for this platform.
+    unsafe { (*dispatch).clUnloadCompiler }.map_or(0, |f| f as usize) == CL_ICD2_TAG_KHR
 }
 
 /// Resolve the dispatch table for a raw OpenCL object.
@@ -305,7 +199,9 @@ pub(crate) fn khr_icd2_has_unload_compiler_tag(pid: PlatformPtr) -> bool {
 // SAFETY: the caller guarantees `object` is a valid OpenCL object whose
 // vendor library is loaded.
 pub(crate) unsafe fn dispatch_for_object_raw(object: *mut c_void) -> *mut _cl_icd_dispatch {
-    // SAFETY: forwarded from the caller.
+    // SAFETY: the caller guarantees object is a valid OpenCL object whose
+    // first word is the vendor dispatch table; for cl_khr_icd2 objects the
+    // second word points to a loader-owned _cl_disp_data.
     unsafe {
         let dispatch = *(object as *mut *mut _cl_icd_dispatch);
         if (*dispatch).clGetPlatformIDs.map_or(0, |f| f as usize) == CL_ICD2_TAG_KHR {
@@ -319,17 +215,24 @@ pub(crate) unsafe fn dispatch_for_object_raw(object: *mut c_void) -> *mut _cl_ic
 
 /// Resolve the dispatch table for a vendor platform handle.
 pub(crate) fn dispatch_for_platform(pid: PlatformPtr) -> *mut _cl_icd_dispatch {
-    ffi_call!(dispatch_for_object_raw, pid.as_raw() as *mut c_void)
+    // SAFETY: PlatformPtr values are only created from live vendor platforms
+    // by platforms_from_raw.
+    unsafe { dispatch_for_object_raw(pid.as_raw() as *mut c_void) }
 }
 
 /// Read an environment variable as bytes.
 pub(crate) fn getenv_bytes(name: &[u8]) -> Option<Vec<u8>> {
-    debug_assert_eq!(name.last(), Some(&0));
-    let ptr = ffi_call!(libc::getenv, name.as_ptr() as *const c_char);
+    // Validate the C-string precondition in safe code; the caller's slice
+    // may be arbitrary bytes.
+    name.iter().position(|&b| b == 0)?;
+    // SAFETY: `name` contains a NUL terminator, and getenv returns either
+    // null or a pointer to a NUL-terminated string owned by the environment.
+    let ptr = unsafe { libc::getenv(name.as_ptr() as *const c_char) };
     if ptr.is_null() {
         None
     } else {
-        Some(cstr_bytes!(ptr).to_vec())
+        // SAFETY: getenv returned a non-null pointer to a valid C string.
+        Some(unsafe { CStr::from_ptr(ptr) }.to_bytes().to_vec())
     }
 }
 
@@ -345,69 +248,79 @@ pub(crate) fn with_cpath<T>(path: &[u8], f: impl FnOnce(*const c_char) -> T) -> 
 /// Read the first line of an ICD/layer file.
 pub(crate) fn read_first_line(path: &[u8]) -> Option<Vec<u8>> {
     with_cpath(path, |cpath| {
-        let file = ffi_call!(libc::fopen, cpath, b"rb\0".as_ptr() as *const c_char);
-        if file.is_null() {
-            return None;
+        // SAFETY: cpath is a NUL-terminated path built by with_cpath.  The
+        // FILE is owned by this function and closed on every path; the
+        // buffer is sized from the file length and fread's count.
+        unsafe {
+            let file = libc::fopen(cpath, b"rb\0".as_ptr() as *const c_char);
+            if file.is_null() {
+                return None;
+            }
+            if libc::fseek(file, 0, libc::SEEK_END) != 0 {
+                libc::fclose(file);
+                return None;
+            }
+            let length = libc::ftell(file);
+            if length <= 0 {
+                libc::fclose(file);
+                return None;
+            }
+            libc::fseek(file, 0, libc::SEEK_SET);
+            let mut buf = vec![0u8; length as usize + 1];
+            let read =
+                libc::fread(buf.as_mut_ptr() as *mut c_void, 1, length as usize, file);
+            libc::fclose(file);
+            if read == 0 {
+                return None;
+            }
+            buf.truncate(read);
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                buf.truncate(pos);
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == 0) {
+                buf.truncate(pos);
+            }
+            Some(buf)
         }
-        if ffi_call!(libc::fseek, file, 0, libc::SEEK_END) != 0 {
-            ffi_call!(libc::fclose, file);
-            return None;
-        }
-        let length = ffi_call!(libc::ftell, file);
-        if length <= 0 {
-            ffi_call!(libc::fclose, file);
-            return None;
-        }
-        ffi_call!(libc::fseek, file, 0, libc::SEEK_SET);
-        let mut buf = vec![0u8; length as usize + 1];
-        let read = ffi_call!(
-            libc::fread,
-            buf.as_mut_ptr() as *mut c_void,
-            1,
-            length as usize,
-            file
-        );
-        ffi_call!(libc::fclose, file);
-        if read == 0 {
-            return None;
-        }
-        buf.truncate(read);
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            buf.truncate(pos);
-        }
-        if let Some(pos) = buf.iter().position(|&b| b == 0) {
-            buf.truncate(pos);
-        }
-        Some(buf)
     })
 }
 
 /// Read directory entry names.
 pub(crate) fn read_dir_names(path: &[u8]) -> Option<Vec<Vec<u8>>> {
     with_cpath(path, |cpath| {
-        let dir = ffi_call!(libc::opendir, cpath);
-        if dir.is_null() {
-            return None;
-        }
-        let mut names = Vec::new();
-        loop {
-            let ent = ffi_call!(libc::readdir, dir);
-            if ent.is_null() {
-                break;
+        // SAFETY: cpath is a NUL-terminated path built by with_cpath.  The
+        // DIR is owned by this function and closed after the loop.  readdir
+        // returns either null or a valid dirent whose d_name is
+        // NUL-terminated.
+        unsafe {
+            let dir = libc::opendir(cpath);
+            if dir.is_null() {
+                return None;
             }
-            let name = cstr_bytes!(ffi_ref!(ent).d_name.as_ptr()).to_vec();
-            names.push(name);
+            let mut names = Vec::new();
+            loop {
+                let ent = libc::readdir(dir);
+                if ent.is_null() {
+                    break;
+                }
+                let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes().to_vec();
+                names.push(name);
+            }
+            libc::closedir(dir);
+            Some(names)
         }
-        ffi_call!(libc::closedir, dir);
-        Some(names)
     })
 }
 
 /// Return `(exists, is_dir)` for a path.
 pub(crate) fn stat_path(path: &[u8]) -> (bool, bool) {
     with_cpath(path, |cpath| {
-        let mut st: libc::stat = ffi_zeroed!();
-        if ffi_call!(libc::stat, cpath, &mut st) == 0 {
+        // SAFETY: libc::stat is a plain C struct, so an all-zero value is a
+        // valid initial value for stat to fill.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: cpath is a NUL-terminated path built by with_cpath and st
+        // is a valid out-parameter.
+        if unsafe { libc::stat(cpath, &mut st) } == 0 {
             // mode_t is u32 on Linux but u16 on macOS.
             let mode: libc::mode_t = st.st_mode;
             let is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR;
@@ -422,7 +335,8 @@ pub(crate) fn stat_path(path: &[u8]) -> (bool, bool) {
 pub(crate) fn strcoll_compare(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     let ca = CString::new(a).unwrap();
     let cb = CString::new(b).unwrap();
-    ffi_call!(libc::strcoll, ca.as_ptr(), cb.as_ptr()).cmp(&0)
+    // SAFETY: both CStrings are valid NUL-terminated strings.
+    unsafe { libc::strcoll(ca.as_ptr(), cb.as_ptr()) }.cmp(&0)
 }
 
 /// Parse an environment value with C `strtol` semantics.
@@ -432,30 +346,43 @@ pub(crate) fn parse_c_long(value: &[u8]) -> Option<c_long> {
     }
     let cvalue = CString::new(value).ok()?;
     let mut end: *mut c_char = null_mut();
-    let num = ffi_call!(libc::strtol, cvalue.as_ptr(), &mut end, 10);
+    // SAFETY: cvalue is NUL-terminated and end is a valid out-parameter.
+    let num = unsafe { libc::strtol(cvalue.as_ptr(), &mut end, 10) };
     if end == cvalue.as_ptr() as *mut c_char {
         return None;
     }
-    if ffi_read!(end) != 0 {
+    // SAFETY: strtol sets end to a position inside cvalue.
+    if unsafe { *end } != 0 {
         return None;
     }
     Some(num)
 }
 
 /// Resolve a symbol using dlsym first, then the ICD's extension function.
-pub(crate) fn get_function_addr(
+/// Resolve an ICD entry point from dlsym or the vendor extension callback.
+///
+/// # Safety
+/// `ext_fn` must be null or the vendor's clGetExtensionFunctionAddress entry
+/// point.  `handle` must be a live dlopen handle for that vendor.
+pub(crate) unsafe fn get_function_addr(
     handle: &DlHandle,
     ext_fn: Option<clGetExtensionFunctionAddress_fn>,
     name: &'static [u8],
 ) -> *mut c_void {
-    debug_assert_eq!(name.last(), Some(&0));
-    let addr1 = ffi_call!(DlHandle::dlsym_raw, handle, name);
+    // Validate the C-string precondition in safe code; this function is
+    // safe to call with an arbitrary byte slice.
+    assert!(name.contains(&0), "symbol name must be NUL-terminated");
+    // SAFETY: name contains a NUL terminator (checked above) and handle is
+    // a live dlopen handle.
+    let addr1 = unsafe { handle.dlsym_raw(name) };
     if addr1.is_null() {
         debug!(1, "Missing global symbol '{}' in ICD, should be skipped", String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]));
     }
     let mut addr2: *mut c_void = null_mut();
     if let Some(ext) = ext_fn {
-        addr2 = ffi_call!(ext, name.as_ptr() as *const c_char);
+        // SAFETY: ext is the vendor's clGetExtensionFunctionAddress entry
+        // point and name is NUL-terminated (checked above).
+        addr2 = unsafe { ext(name.as_ptr() as *const c_char) };
         if addr2.is_null() {
             debug!(1, "Missing function '{}' in ICD, should be skipped", String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]));
         }
@@ -504,12 +431,21 @@ pub(crate) unsafe extern "system" fn clGetICDLoaderInfoOCLICD(
         if string.len() > param_value_size {
             return CL_INVALID_VALUE;
         }
-        // SAFETY: the caller guarantees the output buffer is large enough.
-        copy_to_raw!(param_value, string);
+        // SAFETY: param_value is non-null and the caller guarantees it
+        // points to at least param_value_size bytes; string.len() <=
+        // param_value_size was checked above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                string.as_ptr(),
+                param_value as *mut u8,
+                string.len(),
+            );
+        }
     }
     if !param_value_size_ret.is_null() {
-        // SAFETY: the caller guarantees the size pointer is valid.
-        ffi_write!(param_value_size_ret, string.len());
+        // SAFETY: param_value_size_ret is non-null in this branch and the
+        // caller guarantees it is valid for writes.
+        unsafe { *param_value_size_ret = string.len() };
     }
     CL_SUCCESS
 }
@@ -525,7 +461,9 @@ pub(crate) unsafe fn clGetExtensionFunctionAddress_body(
     if func_name.is_null() {
         return null_mut();
     }
-    let name = cstr_bytes!(func_name);
+    // SAFETY: func_name was checked non-null and the C caller supplies a
+    // NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(func_name) }.to_bytes();
     if let Some(addr) = lookup_extension_function(name) {
         return addr;
     }
@@ -543,9 +481,11 @@ pub(crate) unsafe fn clGetExtensionFunctionAddress_body(
     });
     match matched {
         Some(Some(ext)) => {
-            // The state lock is not held here because the vendor may call
-            // back into the loader.
-            return ffi_call!(ext, func_name);
+            // SAFETY: ext is the vendor's clGetExtensionFunctionAddress
+            // entry point and func_name is a valid C string.  The state lock
+            // is not held here because the vendor may call back into the
+            // loader.
+            return unsafe { ext(func_name) };
         }
         Some(None) => return null_mut(),
         None => {}
@@ -576,32 +516,39 @@ pub(crate) unsafe fn clGetPlatformIDs_body(
         Some(state) if !state.platform_ids.is_empty() => state,
         _ => {
             if !num_platforms.is_null() {
-                // SAFETY: the caller guarantees the out-pointer is valid.
-                ffi_write!(num_platforms, 0);
+                // SAFETY: num_platforms is non-null in this branch and the
+                // caller guarantees it is valid for writes.
+                unsafe { *num_platforms = 0 };
             }
             return CL_PLATFORM_NOT_FOUND_KHR;
         }
     };
     if !num_platforms.is_null() {
-        // SAFETY: the caller guarantees the out-pointer is valid.
-        ffi_write!(num_platforms, state.platform_ids.len() as cl_uint);
+        // SAFETY: num_platforms is non-null in this branch and the caller
+        // guarantees it is valid for writes.
+        unsafe { *num_platforms = state.platform_ids.len() as cl_uint };
     }
     if !platforms.is_null() {
         let n = state.platform_ids.len().min(num_entries as usize);
         for i in 0..n {
-            // SAFETY: the caller guarantees the output array has room for
-            // `num_entries` platform handles.
-            ffi_write!(platforms.add(i), state.platform_ids[i].as_raw());
+            // SAFETY: platforms is non-null and the caller guarantees room
+            // for num_entries cl_platform_id values; i < n <= num_entries.
+            unsafe { *platforms.add(i) = state.platform_ids[i].as_raw() };
         }
     }
     CL_SUCCESS
 }
 
 /// Write an OpenCL error code if the out-pointer is non-null.
-pub(crate) fn set_err(errcode_ret: *mut cl_int, code: cl_int) {
+///
+/// # Safety
+/// `errcode_ret` must be null or a valid `cl_int` pointer supplied by the
+/// OpenCL caller.
+pub(crate) unsafe fn set_err(errcode_ret: *mut cl_int, code: cl_int) {
     if !errcode_ret.is_null() {
-        // SAFETY: the caller guarantees the out-pointer is valid.
-        ffi_write!(errcode_ret, code);
+        // SAFETY: errcode_ret is non-null in this branch and the OpenCL
+        // caller supplied a valid cl_int pointer.
+        unsafe { *errcode_ret = code };
     }
 }
 
@@ -624,55 +571,74 @@ pub(crate) unsafe fn clCreateContext_body(
     let mut i = 0usize;
     if !properties.is_null() {
         loop {
-            // SAFETY: the caller guarantees a zero-terminated property list.
-            let key = ffi_read!(properties.add(i));
+            // SAFETY: properties points to a caller-provided
+            // zero-terminated property list; index i advances in key/value
+            // pairs.
+            let key = unsafe { *properties.add(i) };
             if key == 0 {
                 break;
             }
             if key == CL_CONTEXT_PLATFORM {
-                // SAFETY: CL_CONTEXT_PLATFORM is followed by a value.
-                let platform = ffi_read!(properties.add(i + 1)) as cl_platform_id;
+                // SAFETY: CL_CONTEXT_PLATFORM is followed by a value in the
+                // caller-provided property list.
+                let platform = unsafe { *properties.add(i + 1) } as cl_platform_id;
                 if platform.is_null() {
-                    set_err(errcode_ret, CL_INVALID_PLATFORM);
+                    // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContext_body caller.
+                    unsafe { set_err(errcode_ret, CL_INVALID_PLATFORM); };
                     return null_mut();
                 }
                 if !loader::platform_is_valid(platform) {
-                    set_err(errcode_ret, CL_INVALID_PLATFORM);
+                    // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContext_body caller.
+                    unsafe { set_err(errcode_ret, CL_INVALID_PLATFORM); };
                     return null_mut();
                 }
-                let dispatch = dispatch_for!(platform as *mut c_void);
-                return ffi_call!(
-                    ffi_ref!(dispatch).clCreateContext.unwrap(),
-                    properties,
-                    num_devices,
-                    devices,
-                    pfn_notify,
-                    user_data,
-                    errcode_ret
-                );
+                // SAFETY: platform is a valid platform handle from the
+                // property list and its vendor library is loaded.
+                let dispatch = unsafe { ffi::dispatch_for_object_raw(platform as *mut c_void) };
+                // SAFETY: dispatch is the platform's dispatch table and the
+                // caller upholds the clCreateContext argument contract.
+                return unsafe {
+                    (*dispatch).clCreateContext.unwrap()(
+                        properties,
+                        num_devices,
+                        devices,
+                        pfn_notify,
+                        user_data,
+                        errcode_ret,
+                    )
+                };
             }
             i += 2;
         }
     }
     if devices.is_null() || num_devices == 0 {
-        set_err(errcode_ret, CL_INVALID_VALUE);
+        // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContext_body caller.
+        unsafe { set_err(errcode_ret, CL_INVALID_VALUE); };
         return null_mut();
     }
-    // SAFETY: the caller guarantees `devices` points to `num_devices` entries.
-    if ffi_read!(devices).is_null() {
-        set_err(errcode_ret, CL_INVALID_DEVICE);
+    // SAFETY: the caller guarantees `devices` points to `num_devices`
+    // entries; reading the first entry is valid.
+    if unsafe { *devices }.is_null() {
+        // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by
+        // the clCreateContext caller.
+        unsafe { set_err(errcode_ret, CL_INVALID_DEVICE) };
         return null_mut();
     }
-    let dispatch = dispatch_for!(ffi_read!(devices) as *mut c_void);
-    ffi_call!(
-        ffi_ref!(dispatch).clCreateContext.unwrap(),
-        properties,
-        num_devices,
-        devices,
-        pfn_notify,
-        user_data,
-        errcode_ret
-    )
+    // SAFETY: devices is non-null and its first entry is a valid device
+    // handle whose vendor library is loaded.
+    let dispatch = unsafe { ffi::dispatch_for_object_raw(*devices as *mut c_void) };
+    // SAFETY: dispatch is the device's dispatch table and the caller upholds
+    // the clCreateContext argument contract.
+    unsafe {
+        (*dispatch).clCreateContext.unwrap()(
+            properties,
+            num_devices,
+            devices,
+            pfn_notify,
+            user_data,
+            errcode_ret,
+        )
+    }
 }
 
 /// `clCreateContextFromType` body.
@@ -690,53 +656,71 @@ pub(crate) unsafe fn clCreateContextFromType_body(
     errcode_ret: *mut cl_int,
 ) -> cl_context {
     if loader::num_picds() == 0 {
-        set_err(errcode_ret, CL_INVALID_PLATFORM);
+        // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContextFromType_body caller.
+        unsafe { set_err(errcode_ret, CL_INVALID_PLATFORM); };
         return null_mut();
     }
     let mut i = 0usize;
     if !properties.is_null() {
         loop {
-            // SAFETY: the caller guarantees a zero-terminated property list.
-            let key = ffi_read!(properties.add(i));
+            // SAFETY: properties points to a caller-provided
+            // zero-terminated property list; index i advances in key/value
+            // pairs.
+            let key = unsafe { *properties.add(i) };
             if key == 0 {
                 break;
             }
             if key == CL_CONTEXT_PLATFORM {
-                // SAFETY: CL_CONTEXT_PLATFORM is followed by a value.
-                let platform = ffi_read!(properties.add(i + 1)) as cl_platform_id;
+                // SAFETY: CL_CONTEXT_PLATFORM is followed by a value in the
+                // caller-provided property list.
+                let platform = unsafe { *properties.add(i + 1) } as cl_platform_id;
                 if platform.is_null() || !loader::platform_is_valid(platform) {
-                    set_err(errcode_ret, CL_INVALID_PLATFORM);
+                    // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContextFromType_body caller.
+                    unsafe { set_err(errcode_ret, CL_INVALID_PLATFORM); };
                     return null_mut();
                 }
-                let dispatch = dispatch_for!(platform as *mut c_void);
-                return ffi_call!(
-                    ffi_ref!(dispatch).clCreateContextFromType.unwrap(),
-                    properties,
-                    device_type,
-                    pfn_notify,
-                    user_data,
-                    errcode_ret
-                );
+                // SAFETY: platform is a valid platform handle from the
+                // property list and its vendor library is loaded.
+                let dispatch = unsafe { ffi::dispatch_for_object_raw(platform as *mut c_void) };
+                // SAFETY: dispatch is the platform's dispatch table and the
+                // caller upholds the clCreateContextFromType argument
+                // contract.
+                return unsafe {
+                    (*dispatch).clCreateContextFromType.unwrap()(
+                        properties,
+                        device_type,
+                        pfn_notify,
+                        user_data,
+                        errcode_ret,
+                    )
+                };
             }
             i += 2;
         }
     } else {
         let default_platform = loader::default_platform_raw();
         if default_platform.is_null() {
-            set_err(errcode_ret, CL_INVALID_PLATFORM);
+            // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContextFromType_body caller.
+            unsafe { set_err(errcode_ret, CL_INVALID_PLATFORM); };
             return null_mut();
         }
-        let dispatch = dispatch_for!(default_platform as *mut c_void);
-        return ffi_call!(
-            ffi_ref!(dispatch).clCreateContextFromType.unwrap(),
-            properties,
-            device_type,
-            pfn_notify,
-            user_data,
-            errcode_ret
-        );
+        // SAFETY: default_platform is a valid platform handle selected by
+        // the loader and its vendor library is loaded.
+        let dispatch = unsafe { ffi::dispatch_for_object_raw(default_platform as *mut c_void) };
+        // SAFETY: dispatch is the platform's dispatch table and the caller
+        // upholds the clCreateContextFromType argument contract.
+        return unsafe {
+            (*dispatch).clCreateContextFromType.unwrap()(
+                properties,
+                device_type,
+                pfn_notify,
+                user_data,
+                errcode_ret,
+            )
+        };
     }
-    set_err(errcode_ret, CL_INVALID_PLATFORM);
+    // SAFETY: errcode_ret is null or a valid cl_int pointer supplied by the clCreateContextFromType_body caller.
+    unsafe { set_err(errcode_ret, CL_INVALID_PLATFORM); };
     null_mut()
 }
 
@@ -755,26 +739,34 @@ pub(crate) unsafe fn clGetGLContextInfoKHR_body(
     let mut i = 0usize;
     if !properties.is_null() {
         loop {
-            // SAFETY: the caller guarantees a zero-terminated property list.
-            let key = ffi_read!(properties.add(i));
+            // SAFETY: properties points to a caller-provided
+            // zero-terminated property list; index i advances in key/value
+            // pairs.
+            let key = unsafe { *properties.add(i) };
             if key == 0 {
                 break;
             }
             if key == CL_CONTEXT_PLATFORM {
-                // SAFETY: CL_CONTEXT_PLATFORM is followed by a value.
-                let platform = ffi_read!(properties.add(i + 1)) as cl_platform_id;
+                // SAFETY: CL_CONTEXT_PLATFORM is followed by a value in the
+                // caller-provided property list.
+                let platform = unsafe { *properties.add(i + 1) } as cl_platform_id;
                 if platform.is_null() || !loader::platform_is_valid(platform) {
                     return CL_INVALID_PLATFORM;
                 }
-                let dispatch = dispatch_for!(platform as *mut c_void);
-                return ffi_call!(
-                    ffi_ref!(dispatch).clGetGLContextInfoKHR.unwrap(),
-                    properties,
-                    param_name,
-                    param_value_size,
-                    param_value,
-                    param_value_size_ret
-                );
+                // SAFETY: platform is a valid platform handle from the
+                // property list and its vendor library is loaded.
+                let dispatch = unsafe { ffi::dispatch_for_object_raw(platform as *mut c_void) };
+                // SAFETY: dispatch is the platform's dispatch table and the
+                // caller upholds the clGetGLContextInfoKHR argument contract.
+                return unsafe {
+                    (*dispatch).clGetGLContextInfoKHR.unwrap()(
+                        properties,
+                        param_name,
+                        param_value_size,
+                        param_value,
+                        param_value_size_ret,
+                    )
+                };
             }
             i += 2;
         }
@@ -795,45 +787,58 @@ pub(crate) unsafe fn clWaitForEvents_body(
         return CL_INVALID_VALUE;
     }
     // SAFETY: the caller guarantees `event_list` has `num_events` entries.
-    if ffi_read!(event_list).is_null() {
+    if unsafe { *event_list }.is_null() {
         return CL_INVALID_EVENT;
     }
-    let dispatch = dispatch_for!(ffi_read!(event_list) as *mut c_void);
-    ffi_call!(
-        ffi_ref!(dispatch).clWaitForEvents.unwrap(),
-        num_events,
-        event_list
-    )
+    // SAFETY: event_list is non-null and its first entry is a valid event
+    // handle whose vendor library is loaded.
+    let dispatch = unsafe { ffi::dispatch_for_object_raw(*event_list as *mut c_void) };
+    // SAFETY: dispatch is the event's dispatch table and the caller upholds
+    // the clWaitForEvents argument contract.
+    unsafe {
+        (*dispatch).clWaitForEvents.unwrap()(num_events, event_list)
+    }
 }
 
 /// C `atoi` on an environment value.
 pub(crate) fn atoi_bytes(value: &[u8]) -> c_int {
     let cvalue = CString::new(value).unwrap();
-    ffi_call!(libc::atoi, cvalue.as_ptr())
+    // SAFETY: cvalue is a valid NUL-terminated CString.
+    unsafe { libc::atoi(cvalue.as_ptr()) }
 }
 
 /// Last `dlerror` message, if any.
 pub(crate) fn dlerror_message() -> Option<String> {
-    let ptr = ffi_call!(libc::dlerror);
+    // SAFETY: dlerror returns either null or a valid NUL-terminated string.
+    let ptr = unsafe { libc::dlerror() };
     if ptr.is_null() {
         None
     } else {
-        Some(cstr_bytes!(ptr).to_vec())
+        // SAFETY: dlerror returned a non-null valid C string.
+        Some(unsafe { CStr::from_ptr(ptr) }.to_bytes().to_vec())
             .map(|v| String::from_utf8_lossy(&v).into_owned())
     }
 }
 
 /// Redirect a file descriptor to `/dev/null`, returning a backup.
 pub(crate) fn silence_fd(fd: c_int) -> c_int {
-    let backup = ffi_call!(libc::dup, fd);
-    let nullfd = ffi_call!(
-        libc::open,
-        b"/dev/null\0".as_ptr() as *const c_char,
-        libc::O_WRONLY
-    );
+    // SAFETY: dup is called with a caller-provided descriptor; an invalid
+    // descriptor is reported by the return value, not memory unsafety.
+    let backup = unsafe { libc::dup(fd) };
+    // SAFETY: the path is a static NUL-terminated string; open reports
+    // invalid flags/descriptors through its return value.
+    let nullfd = unsafe {
+        libc::open(
+            b"/dev/null\0".as_ptr() as *const c_char,
+            libc::O_WRONLY,
+        )
+    };
     if nullfd >= 0 {
-        ffi_call!(libc::dup2, nullfd, fd);
-        ffi_call!(libc::close, nullfd);
+        // SAFETY: nullfd is a live descriptor returned by open above.
+        unsafe {
+            libc::dup2(nullfd, fd);
+            libc::close(nullfd);
+        }
     }
     backup
 }
@@ -841,8 +846,11 @@ pub(crate) fn silence_fd(fd: c_int) -> c_int {
 /// Restore a file descriptor previously saved by `silence_fd`.
 pub(crate) fn restore_fd(fd: c_int, backup: c_int) {
     if backup >= 0 {
-        ffi_call!(libc::dup2, backup, fd);
-        ffi_call!(libc::close, backup);
+        // SAFETY: backup is a live descriptor returned by silence_fd.
+        unsafe {
+            libc::dup2(backup, fd);
+            libc::close(backup);
+        }
     }
 }
 
@@ -917,9 +925,14 @@ pub(crate) fn activate_deinit_hot_state() {
     );
 }
 
-/// Clear and free the owned hot state.  Called only when the library is
-/// being unloaded, after no further API calls can occur.
-pub(crate) fn free_hot_state() {
+/// Clear and free the owned hot state.
+///
+/// # Safety
+/// The caller must guarantee that no other thread can call into the loader
+/// (including `hot_state`) while this function runs, and that no further API
+/// calls can occur after it returns.  In this crate that is true only from
+/// the library destructor.
+pub(crate) unsafe fn free_hot_state() {
     HOT_STATE.store(
         null_mut(),
         std::sync::atomic::Ordering::Release,
