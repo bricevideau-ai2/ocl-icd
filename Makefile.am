@@ -12,7 +12,7 @@ pkgconfig_DATA= OpenCL.pc ocl-icd.pc
 EXTRA_DIST=icd_generator.rb ocl_interface.yaml bootstrap \
 	$(TESTFILES) khronos-headers \
 	rust/Cargo.toml rust/Cargo.lock rust/build.rs rust/gen_rust.rb \
-	rust/src/lib.rs rust/rust_loader_shim.c rust/cllayerinfo_main.c \
+	rust/src/lib.rs rust/src/ffi.rs rust/src/loader.rs rust/src/sync.rs rust/rust_loader_shim.c rust/cllayerinfo_main.c \
 	tests/unload_order_icd.c tests/icd2_test_icd.c tests/specific_api_test.c \
 	tests/check-rust-loader.sh \
 	tests/rust_loader_extra.sh rust/bench/bench_loader.c rust/bench/leak_test.c rust/bench/opencl_smoke.c \
@@ -82,6 +82,8 @@ endif
 if RUST_LOADER
 $(RUST_LIB): $(srcdir)/rust/Cargo.toml $(srcdir)/rust/Cargo.lock \
 		$(srcdir)/rust/build.rs $(srcdir)/rust/src/lib.rs \
+		$(srcdir)/rust/src/ffi.rs $(srcdir)/rust/src/loader.rs \
+		$(srcdir)/rust/src/sync.rs \
 		$(srcdir)/rust/gen_rust.rb $(srcdir)/icd_generator.rb \
 		$(srcdir)/ocl_interface.yaml
 	$(MKDIR_P) $(RUST_TARGET_DIR)
