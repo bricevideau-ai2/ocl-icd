@@ -13,8 +13,9 @@ EXTRA_DIST=icd_generator.rb ocl_interface.yaml bootstrap \
 	$(TESTFILES) khronos-headers \
 	rust/Cargo.toml rust/Cargo.lock rust/build.rs rust/gen_rust.rb \
 	rust/src/lib.rs rust/rust_loader_shim.c rust/cllayerinfo_main.c \
-	tests/unload_order_icd.c tests/check-rust-loader.sh \
-	tests/rust_loader_extra.sh rust/bench/bench_loader.c rust/bench/leak_test.c \
+	tests/unload_order_icd.c tests/icd2_test_icd.c tests/specific_api_test.c \
+	tests/check-rust-loader.sh \
+	tests/rust_loader_extra.sh rust/bench/bench_loader.c rust/bench/leak_test.c rust/bench/opencl_smoke.c \
 	rust/README.md rust/REPORT.md rust/DECISIONS.md
 
 ##################################################################
@@ -94,7 +95,7 @@ $(RUST_LIB): $(srcdir)/rust/Cargo.toml $(srcdir)/rust/Cargo.lock \
 	  OCL_ICD_OPENCL_VERSION="$(OPENCL_VERSION)" \
 	  OCL_ICD_DEBUG="$(OCL_ICD_DEBUG_VALUE)" \
 	  CARGO_TARGET_DIR="$(RUST_TARGET_DIR)" \
-	  $(CARGO) build --release --offline --locked
+	  $(CARGO) build --release --locked
 endif
 
 ####################################
@@ -174,7 +175,13 @@ nodist_libdummycl2_la_SOURCES = $(nodist_libdummycl_la_SOURCES)
 libdummycl2_la_LDFLAGS = -module
 
 if RUST_LOADER
-pkglib_LTLIBRARIES += libunloadorderA.la libunloadorderB.la
+pkglib_LTLIBRARIES += libunloadorderA.la libunloadorderB.la libicd2test.la
+libicd2test_la_SOURCES = tests/icd2_test_icd.c
+libicd2test_la_CPPFLAGS = $(AM_CPPFLAGS)
+libicd2test_la_LDFLAGS = -module
+check_PROGRAMS += specific_api_test
+specific_api_test_SOURCES = tests/specific_api_test.c
+specific_api_test_LDADD = libOpenCL.la
 libunloadorderA_la_SOURCES = tests/unload_order_icd.c
 libunloadorderA_la_CPPFLAGS = $(AM_CPPFLAGS) -DTEST_ICD_NAME='"A"' -DTEST_ICD_GPU=1
 libunloadorderA_la_LDFLAGS = -module

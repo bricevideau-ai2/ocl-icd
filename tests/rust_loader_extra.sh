@@ -48,4 +48,31 @@ actual=$(cat "$OCL_ICD_UNLOAD_ORDER_LOG")
   exit 1
 }
 
+
+# cl_khr_icd2 loader-managed dispatch path.
+rm -f "$OCL_ICD_UNLOAD_ORDER_LOG"
+OCL_ICD_FILENAMES="$top/.libs/libicd2test.so" \
+OCL_ICD_VENDORS=/nonexistent \
+OCL_ICD_UNLOAD_ORDER_LOG="$OCL_ICD_UNLOAD_ORDER_LOG" \
+  "$top/cllayerinfo" > /dev/null 2>&1
+expected="load ICD2
+unload ICD2"
+actual=$(cat "$OCL_ICD_UNLOAD_ORDER_LOG")
+[ "$actual" = "$expected" ] || {
+  echo "icd2 unload mismatch: $actual" >&2
+  exit 1
+}
+OCL_ICD_FILENAMES="$top/.libs/libicd2test.so" \
+OCL_ICD_VENDORS=/nonexistent \
+  "$top/ocl_test" > "$top/tests/icd2-test.out" 2>/dev/null
+grep -q '^Found 1 platforms!$' "$top/tests/icd2-test.out" || {
+  echo "icd2 platform discovery failed" >&2; cat "$top/tests/icd2-test.out" >&2; exit 1;
+}
+grep -q '^icd2 test$' "$top/tests/icd2-test.out" || {
+  echo "icd2 platform query failed" >&2; cat "$top/tests/icd2-test.out" >&2; exit 1;
+}
+
+OCL_ICD_VENDORS="$top/vendors" \
+  "$top/specific_api_test"
+
 echo "rust loader extra tests: OK"

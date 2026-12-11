@@ -19,8 +19,10 @@ make check                  # runs the full testsuite plus Rust-only tests
 Without `--enable-rust-loader`, the original C loader is built.
 
 Requirements: a Rust toolchain (tested with rustc/cargo 1.75), Ruby (used by
-the existing `icd_generator.rb`), and the usual C build dependencies.  Cargo
-is invoked in offline mode and only needs the `libc` crate.
+the existing `icd_generator.rb`), and the usual C build dependencies.  The
+only crate dependency is `libc`.  Cargo is invoked with `--locked`; in an
+offline environment set `CARGO_NET_OFFLINE=true` (as this sandbox does) so it
+uses the local registry cache.
 
 To use the freshly built loader without installing it:
 

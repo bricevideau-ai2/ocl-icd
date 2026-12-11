@@ -442,7 +442,7 @@ unsafe fn set_err(errcode_ret: *mut cl_int, code: cl_int) {
     }
 }
 
-fn clGetICDLoaderInfoOCLICD(
+unsafe extern "system" fn clGetICDLoaderInfoOCLICD(
     param_name: cl_icdl_info,
     param_value_size: usize,
     param_value: *mut c_void,
