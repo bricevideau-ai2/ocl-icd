@@ -71,13 +71,14 @@ macOS CI job is provided but was not executable in this environment.
 - `rust/src/lib.rs` — OpenCL types, constants, module declarations and the
   library destructor.
 - `rust/src/ffi.rs` — the FFI boundary: libc/`dlopen` calls, raw-pointer
-  helpers, `DlHandle`, `PlatformPtr`, and the macros used by generated code.
+  helpers, `DlHandle`, `PlatformPtr`, and the OpenCL-specific C ABI bodies.
 - `rust/src/loader.rs` — safe discovery, sorting, layer, platform and
   teardown logic.
 - `rust/src/sync.rs` — the small spin lock protecting mutable loader state.
 - `rust/src/generated.rs` (generated at build time) — typed dispatch tables
   and the C ABI entry points, produced by `gen_rust.rb` from
-  `ocl_interface.yaml`.
+  `ocl_interface.yaml`.  Unsafe operations are written out explicitly with
+  per-site `SAFETY` comments; no macros hide them.
 
 The dispatch hot path uses an immutable, atomically published `HotState`
 snapshot, so normal OpenCL calls do not take the state lock.  See

@@ -227,23 +227,45 @@ re-run from this sandbox.
 ## 9. Unsafe-code refactor (branch `rust-port-unsafe`)
 
 This branch reworks the implementation without changing the loader's
-behaviour.  The C loader is untouched.
+behaviour.  The C loader is untouched.  A second review pass removed the
+macros that had hidden unsafe operations, so the counts below now include
+every site where memory safety is assumed.
 
 ### Where unsafe lives now
 
-* `rust/src/ffi.rs` is the FFI boundary: raw pointers, libc, `dlopen`,
-  `dlsym`, function-address conversions, and the small FFI helper macros.
-* `rust/src/sync.rs` contains the `SpinLock` used for global state.  Its
-  only unsafe code is the `Sync` impl and the two accessor methods.
-* `rust/src/loader.rs` (discovery, sorting, layers, platform bookkeeping,
-  unload ordering) contains no `unsafe` token.
-* `rust/src/lib.rs` contains no `unsafe` token.
-* `generated.rs` contains no `unsafe` token.  The `ffi_fn!` macro in `ffi`
-  defines the C ABI entry points; every generated invocation carries a
-  `// SAFETY:` comment.
+* `rust/src/ffi.rs` contains the raw-pointer/libc/`dlopen`/`dlsym` helpers
+  and the OpenCL-specific C ABI bodies.
+* `rust/src/loader.rs` contains the discovery/sorting/layer/platform logic
+  and 34 explicit unsafe blocks for vendor/layer calls.
+* `rust/src/sync.rs` contains the `SpinLock` used for global state.
+* `generated.rs` contains explicit `unsafe extern` C ABI entry points,
+  explicit `unsafe extern` function-pointer type aliases, and 1015
+  explicit unsafe blocks.
+
+There are no unsafe-hiding macros.  `ffi_call!`, `ffi_read!`, `ffi_write!`,
+`ffi_ref!`, `cstr_bytes!`, `ffi_zeroed!`, `copy_to_raw!`, `ffi_fn!`,
+`ffi_fn_type!`, `fn_from_addr_typed!`, `dlsym_fn!`, and `dispatch_for!`
+were all removed.  `grep -n unsafe` now lists the actual operations.
+
+Every unsafe block has a `// SAFETY:` comment describing the invariant at
+that site.  Generated comments name the API and argument involved, e.g.
+the `clCreatePipe` dispatch call says that `p_context` is a valid object
+from the `clCreatePipe` caller and the vendor library is loaded.  The
+`clIcdGetFunctionAddressForPlatformKHR` call in `_populate_dispatch_table`
+names the symbol being looked up.
+
+The safe-wrapper audit found and fixed:
+
+* `set_err` — now `pub(crate) unsafe fn` with a `# Safety` contract.
+* `platforms_from_raw`, `get_function_addr`, `free_hot_state`, and
+  `query_platform_string` — now `unsafe fn` with `# Safety` contracts.
+* `getenv_bytes` and `get_function_addr` now validate the NUL terminator
+  in safe code before calling libc/`dlsym`.
+* `DlHandle` and `PlatformPtr` keep private raw fields and unsafe
+  constructors, so safe code cannot fabricate invalid handles.
 
 There is no `static mut`.  Global state is a `SpinLock<LoaderState>` with
-owned `Vendor`, `Platform` and `Layer` values.  `DlHandle` owns a `dlopen`
+owned `Vendor`, `Platform`, and `Layer` values.  `DlHandle` owns a `dlopen`
 handle and closes it on drop (or deliberately leaks it where the C loader
 leaves a library open).  `PlatformPtr` wraps vendor platform handles.
 
@@ -252,7 +274,7 @@ snapshot of the first layer dispatch table and the platform handle list,
 published through an `AtomicPtr`.  Deinitialization swaps the active
 pointer to a static deinit snapshot; the owned snapshot is freed only by
 the library destructor after the active pointer is cleared.  This avoids
-both a per-call lock and a use-after-free for readers that race with
+both a per-call lock and a use-after-free for readers that raced with
 teardown.  `DEFAULT_PLATFORM` is a `OnceLock`, and the debug/assume flags
 are atomics or `OnceLock`s.
 
@@ -266,28 +288,36 @@ function-pointer type declarations as well as function definitions.
 | baseline `lib.rs` (5b211c8) | 39 | 29 | 5 | 0 | 11 | 2 | 0 |
 | baseline `generated.rs` | 2 | 572 | 0 | 1 | 0 | 0 | 0 |
 | **baseline total** | **41** | **601** | **5** | **1** | **11** | **2** | **0** |
-| `lib.rs` now | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `loader.rs` now | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `lib.rs` now | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
+| `loader.rs` now | 0 | 0 | 34 | 0 | 0 | 0 | 34 |
 | `sync.rs` now | 0 | 0 | 2 | 1 | 0 | 0 | 3 |
-| `ffi.rs` now | 11 | 14 | 15 | 4 | 0 | 2 | 46 |
-| `generated.rs` now | 0 | 0 | 0 | 0 | 0 | 0 | 402 |
-| **total now** | **11** | **14** | **17** | **5** | **0** | **2** | **451** |
+| `ffi.rs` now | 15 | 11 | 68 | 4 | 0 | 2 | 84 |
+| `generated.rs` now | 1 | 536 | 1015 | 0 | 0 | 0 | 1417 |
+| **total now** | **16** | **554** | **1119** | **5** | **0** | **2** | **1538** |
 
-`generated.rs` has 402 `ffi_fn!` invocations (134 unsupported stubs, 134
-dispatch wrappers, 134 exported entry points).  Each expands to an
-`unsafe extern "system"` function, so the macro expansion still contains
-402 unsafe C ABI functions; they are all in the generated FFI layer and
-all have the same documented caller contract.  The 134 generated function
-pointer type aliases are produced by the `ffi_fn_type!` macro, and the
-callback types are aliases in `ffi`, so no `unsafe extern` tokens appear
-in the generated source.
+The `unsafe {}` count rises from 5 to 1119 because the old macros hid
+1015 blocks in generated code and more in `ffi`/`loader`.  This is the
+intended result: the number of places where safety is assumed is now
+visible rather than reduced by hiding it in a macro definition.
 
-Lines inside explicit `unsafe {}` blocks are 23 in the baseline and 29
-now (27 in `ffi`, 2 in `sync`).  The count rises slightly because raw
-operations that used to be spread through unsafe function bodies are now
-explicit, commented blocks in the FFI layer; the loader, root module and
-generated source have no unsafe function bodies in their source (the
-`ffi_fn!` macro supplies the generated C ABI bodies).
+`unsafe extern` includes:
+
+* 402 generated C ABI entry points;
+* 134 generated function-pointer type aliases;
+* 7 hand-written type aliases in `lib.rs`;
+* 11 in `ffi` (the `clGetICDLoaderInfoOCLICD` function, the
+  `UnknownDispatchFn` alias, seven callback aliases, and two inline
+  callback types in the context bodies).
+
+`unsafe fn` includes `_populate_dispatch_table` and 15 helpers in `ffi`.
+The 402 entry points are `unsafe extern`, not `unsafe fn`, so they are
+counted in the `unsafe extern` row.
+
+Lines inside explicit `unsafe {}` blocks are 23 in the baseline and 1404
+now (200 in `ffi`, 187 in `loader`, 2 in `sync`, 1015 in generated code).
+The baseline number excluded the bodies of unsafe functions, so it is not
+a like-for-like measure; the point is that the unsafe operations are now
+explicit and individually justified.
 
 `#![deny(unsafe_op_in_unsafe_fn)]` is enabled.
 
@@ -325,16 +355,16 @@ Additional checks, all comparing C against Rust:
 Same harness and method as section 5 (`rust/bench/bench_loader.c`, pinned
 to CPU 0, five runs per benchmark).  Medians and ranges:
 
-| measurement | C loader | Rust before refactor | Rust after refactor |
+| measurement | C loader | Rust before refactor | Rust after removing macros |
 |---|---|---|---|
-| `clGetPlatformIDs(0,NULL,&n)` | 3.76 ns (3.76-3.80) | 3.94 ns (3.93-3.96) | 3.94 ns (3.93-3.94) |
-| `clGetPlatformInfo(..., CL_PLATFORM_NAME, ...)` | 13.96 ns (13.95-13.98) | 13.24 ns (13.22-13.37) | 13.84 ns (13.81-13.88) |
+| `clGetPlatformIDs(0,NULL,&n)` | 3.76 ns (3.75-3.76) | 3.94 ns (3.93-3.96) | 3.94 ns (3.93-3.95) |
+| `clGetPlatformInfo(..., CL_PLATFORM_NAME, ...)` | 13.95 ns (13.94-13.96) | 13.24 ns (13.22-13.37) | 13.89 ns (13.86-13.92) |
 
-The refactor did not introduce a meaningful regression.  The
-`clGetPlatformIDs` path is unchanged within noise.  The
-`clGetPlatformInfo` path is about 0.6 ns/call slower than the old Rust
-implementation but is now slightly faster than the C loader on this
-machine; the difference is small compared with run-to-run variation.
+No meaningful regression.  The `clGetPlatformIDs` path is unchanged
+within noise.  The `clGetPlatformInfo` path is about 0.65 ns/call slower
+than the old Rust implementation but remains slightly faster than the C
+loader on this machine; the difference is small compared with run-to-run
+variation.
 
 ### Valgrind
 
@@ -351,7 +381,7 @@ definitely lost, 0 errors.
 
 ### Could not verify here
 
-* macOS.  The new code uses `libc::mode_t` and the same platform
+* macOS.  The code uses `libc::mode_t` and the same platform
   conditionals as before; no macOS-specific type widths are assumed.
 * 32-bit targets and big-endian targets.
 * Concurrent stress of the lock-free hot snapshot against deinitialization.
