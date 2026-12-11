@@ -387,3 +387,67 @@ definitely lost, 0 errors.
 * Concurrent stress of the lock-free hot snapshot against deinitialization.
   The design keeps old snapshots alive until unload, but no stress test was
   run.
+
+## 10. macOS test-script portability
+
+macOS CI reached `make check` with all 34 upstream tests passing, but the
+Rust-specific `check-local` failed because `rust_loader_extra.sh` hardcoded
+`.libs/libOpenCL.so`; libtool produces `libOpenCL.dylib` for the loader on
+macOS.  The script now resolves library names from libtool metadata instead
+of hardcoding an extension.
+
+### Changes
+
+* Added `tests/lib-path.sh`.  It reads `dlname` from a libtool `.la` file,
+  falls back to the first existing entry in `library_names`, and prints the
+  path to the shared library.  This yields `.so` on Linux, `.dylib` for the
+  loader on macOS, and `.so` for libtool modules on macOS (libtool's own
+  module rule).
+* `tests/rust_loader_extra.sh` now resolves `libOpenCL.la`,
+  `libunloadorderA.la`, `libunloadorderB.la`, and `libicd2test.la` through
+  `lib-path.sh`.  It no longer hardcodes `.libs/libOpenCL.so` or the test
+  module `.so` names.
+* `.github/workflows/rust-loader.yml` now uses `lib-path.sh` for the marker
+  gate on both operating systems, removing the OS-specific `.so`/`.dylib`
+  conditionals.
+* `tests/check-rust-loader.sh` usage text no longer assumes `.so`.
+
+### Audit of the Rust-specific test scripts
+
+* No `ldd`, `nm -D`, `readelf`, `objdump`, or GNU-only flags are used by
+  `rust_loader_extra.sh`, `check-rust-loader.sh`, or `lib-path.sh`.
+* No `LD_LIBRARY_PATH` is used; the tests pass `OCL_ICD_FILENAMES`,
+  `OCL_ICD_VENDORS`, `OPENCL_LAYERS`, and the other loader variables
+  directly.  The loader itself uses `dyld` on macOS.
+* `strings`, `grep`, `sed`, `cat`, `dirname`, and `cd` are available in the
+  macOS base system.  The scripts use POSIX shell constructs.
+* The remaining `.so` names in `tests/testsuite-*.at` and the generated
+  vendor `.icd` files refer to libtool modules built with `-module`.
+  libtool deliberately uses `.so` for modules on macOS, and the 34
+  upstream tests already passed on the macOS runner, so these are not
+  Linux-only assumptions.
+* `tests/lib-path.sh` is included in `EXTRA_DIST`, so `make distcheck`
+  exercises it in the distribution tree.
+
+### Verification
+
+Linux:
+
+```
+make check
+make distcheck DISTCHECK_CONFIGURE_FLAGS="--enable-official-khronos-headers --enable-rust-loader"
+```
+
+Both pass.  `lib-path.sh` resolves the loader as
+`.libs/libOpenCL.so.1` and test modules as `.libs/libunloadorderA.so.0`
+etc. on Linux, and the extra tests pass using those paths.
+
+Unverified here:
+
+* The macOS CI job has not been rerun after this change.  The previous run
+  proved that bootstrap, configure, build, the Rust marker check, and the
+  34 upstream tests work on macOS; only the `check-local` path bug was
+  observed to fail.
+* The macOS `lib-path.sh` output was not directly observed.  It is based
+  on libtool's `dlname` metadata: `.dylib` for the loader and `.so` for
+  `-module` test libraries.
