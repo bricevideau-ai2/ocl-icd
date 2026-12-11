@@ -344,7 +344,10 @@ unsafe fn stat_path(path: &[u8]) -> (bool, bool) {
     with_cpath(path, |cpath| {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::stat(cpath, &mut st) == 0 {
-            let is_dir = (st.st_mode as u32 & libc::S_IFMT) == libc::S_IFDIR;
+            // mode_t is u32 on Linux but u16 on macOS, so keep the
+            // platform's native type instead of casting to a fixed width.
+            let mode: libc::mode_t = st.st_mode;
+            let is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR;
             (true, is_dir)
         } else {
             (false, false)

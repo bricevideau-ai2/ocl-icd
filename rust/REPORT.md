@@ -175,11 +175,15 @@ Other valgrind runs:
   exit; the Rust loader reports 1,024 bytes still reachable, allocated by the
   Rust standard library's stdout line buffer.  It is reachable, not lost.
 
+
 ## 7. What could not be verified here
 
-* macOS and the GitHub Actions jobs were written but cannot be executed in
-  this Linux-only sandbox.  The macOS link path (`-force_load`, no version
-  script) mirrors the existing C build's platform conditionals.
+* macOS and the GitHub Actions jobs cannot be executed in this Linux-only
+  sandbox.  The first macOS run failed to compile because of the `mode_t`
+  width issue described above; the fix was checked with a `u16`-`mode_t`
+  mock libc and with the Linux build, but the macOS job itself has not been
+  re-run here.  The macOS link path (`-force_load`, no version script)
+  mirrors the existing C build's platform conditionals.
 * 32-bit x86 and the 32-bit `CL_ICD2_TAG_KHR` value were not exercised; this
   host is 64-bit little-endian ARM.
 * Windows is not a target of this port.
@@ -190,3 +194,32 @@ Other valgrind runs:
   when set, the test ICDs' destructors run at process exit rather than during
   loader deinitialization.  The Rust-only automated test covers the normal
   reverse-order deinitialization path.
+
+## 8. Portability follow-up (macOS CI)
+
+The first macOS CI run exposed a compile error in `stat_path`:
+
+```
+let is_dir = (st.st_mode as u32 & libc::S_IFMT) == libc::S_IFDIR;
+```
+
+`mode_t` is `u32` on Linux but `u16` on macOS, so the fixed-width cast was
+wrong.  The code now keeps the platform type:
+
+```
+let mode: libc::mode_t = st.st_mode;
+let is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR;
+```
+
+The rest of `rust/src/lib.rs` was audited for fixed-width libc assumptions
+(file offsets, `c_long`, `c_int`, `size_t`, `st_mode`, `S_IFMT`, `S_IFDIR`,
+`RTLD_*`, `SEEK_*`, `O_*`, etc.).  The other casts are between C types whose
+widths match on Linux and macOS, or are range-checked conversions to `usize`.
+The only target-specific sections are the Linux `.fini_array` and macOS
+`__DATA,__mod_term_func` destructor registrations.
+
+To gain some confidence without a macOS host, the crate was also checked
+against a temporary copy of the `libc` crate with `mode_t` changed to `u16`
+(the macOS width); it compiled successfully.  The Linux build and
+`make check` still pass after the fix.  The macOS CI job itself could not be
+re-run from this sandbox.

@@ -33,6 +33,9 @@ written for reviewers; `REPORT.md` contains the verification results.
   and the vendor is given the pointer with `clIcdSetPlatformDispatchDataKHR`.
 * `CL_API_CALL` is mapped to `extern "system"`, which is the platform C
   calling convention on all targets supported by the C loader.
+* Native libc types are used for platform calls rather than fixed-width
+  integers (for example `libc::mode_t` for `st_mode`, which is `u16` on
+  macOS and `u32` on Linux).
 
 ## Behaviour
 
