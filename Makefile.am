@@ -10,7 +10,12 @@ pkgconfigdir = $(libdir)/pkgconfig
 pkgconfig_DATA= OpenCL.pc ocl-icd.pc
 
 EXTRA_DIST=icd_generator.rb ocl_interface.yaml bootstrap \
-	$(TESTFILES) khronos-headers
+	$(TESTFILES) khronos-headers \
+	rust/Cargo.toml rust/Cargo.lock rust/build.rs rust/gen_rust.rb \
+	rust/src/lib.rs rust/rust_loader_shim.c rust/cllayerinfo_main.c \
+	tests/unload_order_icd.c tests/check-rust-loader.sh \
+	tests/rust_loader_extra.sh rust/bench/bench_loader.c rust/bench/leak_test.c \
+	rust/README.md rust/REPORT.md rust/DECISIONS.md
 
 ##################################################################
 # Main OpenCL ICD Loader library
@@ -46,23 +51,68 @@ libOpenCL_la_CFLAGS= $(NO_DEPRECATED_DECLARATIONS_FLAGS) \
 	-DETC_OPENCL_VENDORS=\"@OCL_ICD_VENDORDIR@\" \
 	-DETC_OPENCL_LAYERS=\"@OCL_ICD_LAYERDIR@\"
 
+if RUST_LOADER
+RUST_TARGET_DIR = $(abs_top_builddir)/rust/target
+RUST_LIB = $(RUST_TARGET_DIR)/release/libocl_icd_rust.a
+if MACOS
+RUST_WHOLE_ARCHIVE_LDFLAGS = -Wl,-force_load,$(RUST_LIB)
+else
+RUST_WHOLE_ARCHIVE_LDFLAGS = -Wl,--whole-archive,$(RUST_LIB),--no-whole-archive
+endif
+libOpenCL_la_SOURCES = rust/rust_loader_shim.c
+nodist_libOpenCL_la_SOURCES =
+libOpenCL_la_LIBADD = $(PTHREAD_LIBS) $(RUST_LOADER_LIBS)
+libOpenCL_la_DEPENDENCIES = $(RUST_LIB)
+BUILT_SOURCES += $(RUST_LIB)
+else
 libOpenCL_la_SOURCES = ocl_icd_loader.c ocl_icd_loader.h ocl_icd_debug.h
 nodist_libOpenCL_la_SOURCES = ocl_icd_loader_gen.c ocl_icd.h
-libOpenCL_la_LDFLAGS = -version-info 1:0:0 $(PTHREAD_CFLAGS)
 libOpenCL_la_LIBADD = $(PTHREAD_LIBS)
+endif
+libOpenCL_la_LDFLAGS = -version-info 1:0:0 $(PTHREAD_CFLAGS)
+if RUST_LOADER
+libOpenCL_la_LDFLAGS += $(RUST_WHOLE_ARCHIVE_LDFLAGS)
+endif
 if USE_MAP
 libOpenCL_la_LDFLAGS += -Wl,--version-script,ocl_icd_loader_gen.map
 libOpenCL_la_DEPENDS = ocl_icd_loader_gen.map
+endif
+
+if RUST_LOADER
+$(RUST_LIB): $(srcdir)/rust/Cargo.toml $(srcdir)/rust/Cargo.lock \
+		$(srcdir)/rust/build.rs $(srcdir)/rust/src/lib.rs \
+		$(srcdir)/rust/gen_rust.rb $(srcdir)/icd_generator.rb \
+		$(srcdir)/ocl_interface.yaml
+	$(MKDIR_P) $(RUST_TARGET_DIR)
+	cd $(srcdir)/rust && \
+	  OCL_ICD_DATABASE="$(abs_top_srcdir)/ocl_interface.yaml" \
+	  OCL_ICD_HEADERS="$(abs_top_srcdir)/khronos-headers/CL" \
+	  OCL_ICD_VENDORDIR="$(OCL_ICD_VENDORDIR)" \
+	  OCL_ICD_LAYERDIR="$(OCL_ICD_LAYERDIR)" \
+	  OCL_ICD_VERSION="$(PACKAGE_VERSION)" \
+	  OCL_ICD_NAME="$(PACKAGE_NAME)" \
+	  OCL_ICD_OPENCL_VERSION="$(OPENCL_VERSION)" \
+	  OCL_ICD_DEBUG="$(OCL_ICD_DEBUG_VALUE)" \
+	  CARGO_TARGET_DIR="$(RUST_TARGET_DIR)" \
+	  $(CARGO) build --release --offline --locked
 endif
 
 ####################################
 # A utility to list loaded layers
 bin_PROGRAMS = cllayerinfo
 
+if RUST_LOADER
+cllayerinfo_SOURCES = rust/cllayerinfo_main.c
+cllayerinfo_CFLAGS = $(AM_CFLAGS)
+cllayerinfo_LDFLAGS = $(PTHREAD_CFLAGS) $(RUST_WHOLE_ARCHIVE_LDFLAGS)
+cllayerinfo_LDADD = $(PTHREAD_LIBS) $(RUST_LOADER_LIBS)
+cllayerinfo_DEPENDENCIES = $(RUST_LIB)
+else
 cllayerinfo_SOURCES = cllayerinfo.c $(libOpenCL_la_SOURCES)
 nodist_cllayerinfo_SOURCES = $(nodist_libOpenCL_la_SOURCES)
 cllayerinfo_CFLAGS = -DCLLAYERINFO $(libOpenCL_la_CFLAGS)
 cllayerinfo_LDFLAGS = $(PTHREAD_CFLAGS) $(PTHREAD_LIBS)
+endif
 
 ####################################
 # A very small program test
@@ -86,8 +136,11 @@ vendors/dummycl-noext.icd:
 	$(MKDIR_P) vendors
 	echo "$(CURDIR)/.libs/libdummycl-noext.so" > $@
 
-clean-local: mostlyclean-generic clean-generic
+clean-local: mostlyclean-generic clean-generic clean-rust-loader
 	-rmdir vendors
+
+clean-rust-loader:
+	rm -rf $(abs_top_builddir)/rust/target
 
 ##################################################################
 # dummy OpenCL ICD
@@ -119,6 +172,16 @@ libdummycl_noext_la_CPPFLAGS = $(AM_CPPFLAGS) -DICD_WITHOUT_EXTENSION
 libdummycl2_la_SOURCES = $(libdummycl_la_SOURCES)
 nodist_libdummycl2_la_SOURCES = $(nodist_libdummycl_la_SOURCES)
 libdummycl2_la_LDFLAGS = -module
+
+if RUST_LOADER
+pkglib_LTLIBRARIES += libunloadorderA.la libunloadorderB.la
+libunloadorderA_la_SOURCES = tests/unload_order_icd.c
+libunloadorderA_la_CPPFLAGS = $(AM_CPPFLAGS) -DTEST_ICD_NAME='"A"' -DTEST_ICD_GPU=1
+libunloadorderA_la_LDFLAGS = -module
+libunloadorderB_la_SOURCES = tests/unload_order_icd.c
+libunloadorderB_la_CPPFLAGS = $(AM_CPPFLAGS) -DTEST_ICD_NAME='"B"' -DTEST_ICD_GPU=2
+libunloadorderB_la_LDFLAGS = -module
+endif
 libdummycl2_la_CPPFLAGS = $(AM_CPPFLAGS) -DICD_SUFFIX=\"2\"
 nodist_libdummylayer_la_SOURCES = dummy_icd_layer_gen.c
 libdummylayer_la_LDFLAGS = -module

@@ -24,8 +24,19 @@ EXTRA_DIST = $(TESTSUITES_SRC) $(srcdir)/package.m4 $(TESTSUITE) atlocal.in aten
 TESTSUITE = $(srcdir)/testsuite
 DISTCLEANFILES = atconfig
 
-check-local: atconfig atlocal $(TESTSUITE)
+if RUST_LOADER
+RUST_LOADER_EXTRA_TESTS = rust-loader-extra-tests
+endif
+check-local: atconfig atlocal $(TESTSUITE) $(RUST_LOADER_EXTRA_TESTS)
 	$(SHELL) '$(TESTSUITE)' $(TESTSUITEFLAGS)
+if RUST_LOADER
+	$(SHELL) $(srcdir)/rust_loader_extra.sh $(abs_top_builddir)
+endif
+
+if RUST_LOADER
+.PHONY: rust-loader-extra-tests
+rust-loader-extra-tests: $(top_builddir)/ocl_test$(EXEEXT)
+endif
 
 installcheck-local: atconfig atlocal $(TESTSUITE)
 	$(SHELL) '$(TESTSUITE)' AUTOTEST_PATH='$(bindir):$(abs_top_builddir)' \
@@ -34,6 +45,7 @@ installcheck-local: atconfig atlocal $(TESTSUITE)
 clean-local:
 	test ! -f '$(TESTSUITE)' || \
 	$(SHELL) '$(TESTSUITE)' --clean
+	rm -f unload-order.log unload-order.out
 
 AUTOM4TE = $(SHELL) $(top_srcdir)/build-aux/missing --run autom4te
 AUTOTEST = $(AUTOM4TE) --language=autotest

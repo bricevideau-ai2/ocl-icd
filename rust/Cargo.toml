@@ -1,0 +1,19 @@
+[package]
+name = "ocl-icd-rust"
+version = "2.3.5"
+edition = "2021"
+description = "Rust port of the ocl-icd OpenCL ICD loader"
+license = "BSD-2-Clause"
+build = "build.rs"
+
+[lib]
+name = "ocl_icd_rust"
+crate-type = ["staticlib"]
+
+[dependencies]
+libc = "0.2.155"
+
+[profile.release]
+opt-level = 3
+debug = false
+panic = "abort"

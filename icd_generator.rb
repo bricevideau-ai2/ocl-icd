@@ -1073,6 +1073,7 @@ OptionParser.new do |opts|
   end
 end.parse!
 
+if __FILE__ == $0
 if !options[:database] then
   options[:database] = "ocl_interface.yaml"
 end
@@ -1095,5 +1096,6 @@ elsif options[:mode] == :database then
   IcdGenerator.generate_from_database(options[:database])
 else
   raise "Mode must be one of generate, database or update-database not #{options[:mode]}"
+end
 end
 

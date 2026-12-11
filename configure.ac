@@ -17,7 +17,7 @@ case $host_os in
   *darwin*) macos="yes" ;;
   *) macos="no" ;;
 esac
-AM_INIT_AUTOMAKE([-Wall -Werror foreign 1.9 tar-pax check-news color-tests parallel-tests])
+AM_INIT_AUTOMAKE([-Wall -Werror foreign 1.9 tar-pax check-news color-tests parallel-tests subdir-objects])
 AMX_SILENT_RULES([AM_DEFAULT_VERBOSITY=1])
 # AM_PROG_AR must be called before LT_INIT...
 AM_PROG_AR
@@ -152,6 +152,34 @@ if  test "x$use_debug" != xno ; then
   AC_DEFINE([DEBUG_OCL_ICD], [1],
             [Add DEBUG additionnal code])
 fi
+
+# --enable-rust-loader
+AC_ARG_ENABLE([rust-loader],
+  [AS_HELP_STRING([--enable-rust-loader],
+               [build the Rust ICD loader instead of the C loader])],
+  [rust_loader=$enableval],
+  [rust_loader=no])
+if test "x$rust_loader" = xyes ; then
+  AC_PATH_PROG([CARGO], [cargo], [])
+  AC_PATH_PROG([RUSTC], [rustc], [])
+  if test -z "$CARGO" || test -z "$RUSTC" ; then
+    AC_MSG_ERROR([--enable-rust-loader requires cargo and rustc])
+  fi
+  AC_MSG_NOTICE([Rust loader enabled (cargo: $CARGO, rustc: $RUSTC)])
+fi
+AM_CONDITIONAL([RUST_LOADER], [test "x$rust_loader" = xyes])
+AM_CONDITIONAL([MACOS], [test "x$macos" = xyes])
+case $host_os in
+  darwin*) RUST_LOADER_LIBS="-lm" ;;
+  *) RUST_LOADER_LIBS="-ldl -lpthread -lm" ;;
+esac
+AC_SUBST([RUST_LOADER_LIBS])
+if test "x$use_debug" != xno ; then
+  OCL_ICD_DEBUG_VALUE=1
+else
+  OCL_ICD_DEBUG_VALUE=0
+fi
+AC_SUBST([OCL_ICD_DEBUG_VALUE])
 
 # --enable-update-database
 AC_ARG_ENABLE([update-database],

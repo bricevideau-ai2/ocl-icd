@@ -1,0 +1,80 @@
+name: Rust loader
+
+on: [push, pull_request]
+
+jobs:
+  build-and-check:
+    name: ${{ matrix.loader }} loader / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        loader: [c, rust]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install automake libtool
+
+      - name: Install Rust
+        if: matrix.loader == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+
+      - run: ./bootstrap
+
+      - name: Configure
+        run: |
+          if [ "${{ matrix.loader }}" = rust ]; then
+            ./configure --enable-official-khronos-headers --enable-rust-loader
+          else
+            ./configure --enable-official-khronos-headers
+          fi
+
+      - run: make -j2
+
+      - name: Verify the Rust loader is the one under test
+        if: matrix.loader == 'rust'
+        run: |
+          if [ "${{ runner.os }}" = macOS ]; then
+            lib=.libs/libOpenCL.dylib
+          else
+            lib=.libs/libOpenCL.so
+          fi
+          tests/check-rust-loader.sh "$lib"
+
+      - name: Verify the gate rejects the C loader
+        if: matrix.loader == 'c'
+        run: |
+          if [ "${{ runner.os }}" = macOS ]; then
+            lib=.libs/libOpenCL.dylib
+          else
+            lib=.libs/libOpenCL.so
+          fi
+          if tests/check-rust-loader.sh "$lib"; then
+            echo "Rust-loader gate unexpectedly accepted the C loader" >&2
+            exit 1
+          fi
+
+      - run: make check
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testsuite-${{ matrix.loader }}-${{ matrix.os }}
+          path: |
+            tests/testsuite.log
+            tests/unload-order.log
+            tests/unload-order.out
+
+  distcheck-rust:
+    name: distcheck with Rust loader
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: ./bootstrap
+      - run: ./configure --enable-official-khronos-headers
+      - run: make distcheck DISTCHECK_CONFIGURE_FLAGS="--enable-official-khronos-headers --enable-rust-loader"
