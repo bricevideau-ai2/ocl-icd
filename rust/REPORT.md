@@ -286,7 +286,8 @@ Lines inside explicit `unsafe {}` blocks are 23 in the baseline and 29
 now (27 in `ffi`, 2 in `sync`).  The count rises slightly because raw
 operations that used to be spread through unsafe function bodies are now
 explicit, commented blocks in the FFI layer; the loader, root module and
-generated source have no unsafe function bodies at all.
+generated source have no unsafe function bodies in their source (the
+`ffi_fn!` macro supplies the generated C ABI bodies).
 
 `#![deny(unsafe_op_in_unsafe_fn)]` is enabled.
 

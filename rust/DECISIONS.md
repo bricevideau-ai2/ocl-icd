@@ -105,11 +105,12 @@ layers:
 There is no `static mut`.  Mutable state is owned by
 `SpinLock<LoaderState>`.  `SpinLock` is a small `UnsafeCell`-based lock in
 `sync.rs`; its only unsafe code is the `Sync` impl and the two accessor
-methods.  A spin lock was chosen over `std::sync::RwLock`/`Mutex` because
-the loader never calls vendor or layer code while holding the lock, and the
-standard locks cost roughly 14 ns per acquisition on the benchmark machine
-versus roughly 2-3 ns for the spin lock.  (An earlier prototype used
-`RwLock`; it was abandoned after measurement.)
+methods.  A spin lock was chosen over `std::sync::RwLock`/`Mutex` because the loader
+never calls vendor or layer code while holding the lock, and an early
+`RwLock` prototype was slower on the dispatch hot path.  A standalone
+microbenchmark on this ARM host measured about 13.6 ns per lock/unlock
+pair for the spin lock and about 15.3 ns for `std::sync::Mutex`; the final
+design avoids taking either lock on the dispatch hot path.
 
 The dispatch hot path is lock-free.  `ffi::HotState` is an immutable
 snapshot containing the first layer's dispatch table (or the deinit table)
@@ -134,9 +135,10 @@ atomics or `OnceLock`s.
 * `ffi` contains 15 small unsafe blocks (macro definitions and the few
   libc/raw-pointer operations) and 11 unsafe helper functions.  All have
   `// SAFETY:` comments.
-* Function addresses are type-erased for the extension lookup table with a
-  single `transmute` in the `func_addr!` macro, and converted back with a
-  single `transmute_copy` in `fn_from_addr`.  Both are confined to `ffi`.
+* The extension lookup table stores function addresses as `usize` (a
+  runtime cast).  `fn_from_addr` converts a raw address back to a typed
+  function pointer with the only `transmute_copy` in the crate.  Both are
+  confined to `ffi`.
 * `DlHandle` and `PlatformPtr` have `Send`/`Sync` impls because they are
   process-wide handles protected by the loader state lock.
 * `sync.rs` contains the `SpinLock` `Sync` impl and its two accessor
