@@ -37,21 +37,13 @@ jobs:
       - name: Verify the Rust loader is the one under test
         if: matrix.loader == 'rust'
         run: |
-          if [ "${{ runner.os }}" = macOS ]; then
-            lib=.libs/libOpenCL.dylib
-          else
-            lib=.libs/libOpenCL.so
-          fi
+          lib=$(tests/lib-path.sh libOpenCL.la)
           tests/check-rust-loader.sh "$lib"
 
       - name: Verify the gate rejects the C loader
         if: matrix.loader == 'c'
         run: |
-          if [ "${{ runner.os }}" = macOS ]; then
-            lib=.libs/libOpenCL.dylib
-          else
-            lib=.libs/libOpenCL.so
-          fi
+          lib=$(tests/lib-path.sh libOpenCL.la)
           if tests/check-rust-loader.sh "$lib"; then
             echo "Rust-loader gate unexpectedly accepted the C loader" >&2
             exit 1

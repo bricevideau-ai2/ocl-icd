@@ -14,7 +14,7 @@ EXTRA_DIST=icd_generator.rb ocl_interface.yaml bootstrap \
 	rust/Cargo.toml rust/Cargo.lock rust/build.rs rust/gen_rust.rb \
 	rust/src/lib.rs rust/src/ffi.rs rust/src/loader.rs rust/src/sync.rs rust/rust_loader_shim.c rust/cllayerinfo_main.c \
 	tests/unload_order_icd.c tests/icd2_test_icd.c tests/specific_api_test.c \
-	tests/check-rust-loader.sh \
+	tests/check-rust-loader.sh tests/lib-path.sh \
 	tests/rust_loader_extra.sh rust/bench/bench_loader.c rust/bench/leak_test.c rust/bench/opencl_smoke.c \
 	rust/README.md rust/REPORT.md rust/DECISIONS.md
 
